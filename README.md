@@ -56,7 +56,7 @@ or compiled runtimes.
 - `engine/tests/`: host-side checks for the vertex shader batcher, retained buffers, the render
   queue and pause handling.
 - `mods/`, `mod-tools/`: the 2026 roster packs and the tools to build them from your own
-  `Data/data.gob`. The browser launcher applies them; the TV app doesn't install them yet.
+  `Data/data.gob`. On the TV, install them with `android-tv/scripts/install_roster.py`.
 - `site/`, `tools/`: the original project's browser launcher and site build.
 
 ## Credits

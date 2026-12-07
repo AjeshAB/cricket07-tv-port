@@ -66,8 +66,11 @@ them in `userdata/`, and they survive re-importing the game.
 
 ## Notes
 
-- The 2026 roster packs (`mods/`) are applied by the browser launcher's workers. They are not
-  installed by this app yet, so the TV runs the original teams.
+- **2026 rosters:** `android-tv/scripts/install_roster.py modern-2026` installs the IPL 2026 sides
+  and India's ODI squad (squad data from `mod-tools/fetch_ipl_sources.py`). `world-2026` installs
+  every nation's 2026 squads, the IPL sides and the dream XIs instead, and `--restore` puts the
+  original teams back. It patches `data.gob` on the TV over adb the same reversible way the browser
+  launcher does. Close the game first.
 - A 2 GB TV box is tight: the game maps about 0.6 GB of archives, and DXT textures are expanded to
   RGBA on GPUs without BC compression (most Mali parts). Close other apps if it gets killed while
   loading.
