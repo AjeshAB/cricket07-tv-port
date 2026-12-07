@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TV setup screen. Margins keep everything inside the 5% overscan safe area. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="horizontal"
+    android:paddingStart="58dp"
+    android:paddingEnd="58dp"
+    android:paddingTop="32dp"
+    android:paddingBottom="32dp">
+
+    <!-- left: actions -->
+    <ScrollView
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:layout_marginEnd="32dp"
+        android:scrollbars="none">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Cricket 07"
+                android:textColor="@color/fg"
+                android:textSize="34sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:layout_marginBottom="18dp"
+                android:textColor="@color/dim"
+                android:textSize="16sp" />
+
+            <Button android:id="@+id/play" style="@style/TvButton" android:text="▶  Play" android:nextFocusUp="@id/play" />
+            <Button android:id="@+id/import_folder" style="@style/TvButton" android:text="Import game files from USB drive / folder" />
+
+            <ProgressBar
+                android:id="@+id/progress"
+                style="@android:style/Widget.Material.ProgressBar.Horizontal"
+                android:layout_width="match_parent"
+                android:layout_height="10dp"
+                android:layout_marginBottom="12dp"
+                android:max="1000"
+                android:visibility="gone" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:layout_marginBottom="8dp"
+                android:text="Settings"
+                android:textColor="@color/accent"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+            <Button android:id="@+id/opt_players" style="@style/TvButton" />
+            <Button android:id="@+id/opt_picture" style="@style/TvButton" />
+            <Button android:id="@+id/opt_resolution" style="@style/TvButton" />
+            <Button android:id="@+id/opt_audio" style="@style/TvButton" />
+            <Button android:id="@+id/opt_fps" style="@style/TvButton" />
+            <Button android:id="@+id/opt_renderer" style="@style/TvButton" />
+            <Button android:id="@+id/remove_files" style="@style/TvButton" android:text="Delete imported game files" android:nextFocusDown="@id/remove_files" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- right: help -->
+    <!-- Focusable so a remote can reach it (D-pad right) and scroll it (up / down). -->
+    <ScrollView
+        android:id="@+id/help_scroll"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:focusable="true"
+        android:nextFocusLeft="@id/play"
+        android:nextFocusUp="@id/help_scroll"
+        android:nextFocusDown="@id/help_scroll"
+        android:nextFocusRight="@id/help_scroll"
+        android:background="@drawable/help_focus"
+        android:padding="4dp"
+        android:scrollbars="vertical">
+        <TextView
+            android:id="@+id/help"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/panel"
+            android:padding="22dp"
+            android:lineSpacingExtra="4dp"
+            android:textColor="@color/fg"
+            android:textSize="15sp" />
+    </ScrollView>
+</LinearLayout>

@@ -14,6 +14,8 @@
 #include <SDL2/SDL_main.h>
 #include <android/log.h>
 #include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -73,8 +75,29 @@ int SDL_main(int argc, char *argv[]) {
     const char *internal = SDL_AndroidGetInternalStoragePath();
     if (internal) snprintf(g_rung_path, sizeof g_rung_path, "%s/engine-progress.txt", internal);
 
+    /* Options after the game folder, from the app's settings (android-tv/ CricketActivity):
+         --pads=N  how many controllers the game is offered (RC_PADS; 2 = local two-player)
+         --fill    stretch the 4:3 picture across the screen
+         --mute    no audio          --log  host log to logcat (RC_LOG)
+         --fps     on-screen FPS meter
+         --render-height=N  render at most N lines and scale up to the screen
+         --renderer=gles|vulkan  OpenGL ES straight through EGL (default, render_gles.c) or wgpu
+         --backend=gl  with --renderer=vulkan: wgpu's own GL backend instead (slow; diagnostics) */
+    const char *game = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strncmp(a, "--pads=", 7)) setenv("RC_PADS", a + 7, 1);
+        else if (!strcmp(a, "--fill")) { extern int g_fill_screen; g_fill_screen = 1; }
+        else if (!strcmp(a, "--mute")) setenv("RC_NO_AUDIO", "1", 1);
+        else if (!strcmp(a, "--log")) setenv("RC_LOG", "1", 1);
+        else if (!strcmp(a, "--fps")) { extern int g_show_fps; g_show_fps = 1; setenv("RC_LOG_FPS", "1", 1); }
+        else if (!strncmp(a, "--render-height=", 16)) setenv("RC_RENDER_HEIGHT", a + 16, 1);
+        else if (!strncmp(a, "--backend=", 10)) setenv("RC_WGPU_BACKEND", a + 10, 1);
+        else if (!strncmp(a, "--renderer=", 11)) setenv("RC_RENDERER", a + 11, 1);
+        else if (a[0] != '-' && !game) game = a;
+        else fprintf(stderr, "ignoring argument %s\n", a);
+    }
     char fallback[1024];
-    const char *game = argc > 1 ? argv[1] : NULL;
     if (!game) {
         const char *base = SDL_AndroidGetExternalStoragePath();
         if (!base) base = SDL_AndroidGetInternalStoragePath();

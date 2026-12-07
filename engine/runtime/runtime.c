@@ -8,6 +8,9 @@
 #include <sys/mman.h>
 
 uint8_t *g_mem;
+#if defined(RC_GUEST_COMPACT) && !defined(__EMSCRIPTEN__)
+uint32_t g_guest_valloc_hi;   /* see runtime.h */
+#endif
 
 /* ------------------------------------------------------------------ function table */
 
@@ -361,9 +364,19 @@ void runtime_init(CPU *c) {
 #ifdef __EMSCRIPTEN__
     g_mem = calloc(1, (size_t)GUEST_SPACE + 0x10000);
     if (!g_mem) { fprintf(stderr, "cannot allocate guest memory\n"); exit(1); }
+#elif defined(RC_GUEST_COMPACT)
+    /* largest window this process can reserve, 1.125 GB down to 832 MB (heap + ~600 MB of archive
+       views + thread stacks and pools); what is left stays for host thread stacks and the GPU driver */
+    g_mem = NULL;
+    for (uint32_t sz = 0x48000000u; sz >= 0x34000000u; sz -= 0x01000000u) {
+        void *p = mmap(NULL, (size_t)sz + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED) { g_mem = p; g_guest_valloc_hi = sz; break; }
+    }
+    if (!g_mem) { fprintf(stderr, "cannot reserve an 832 MB guest window: not enough address space\n"); exit(1); }
+    fprintf(stderr, "guest window: %u MB\n", g_guest_valloc_hi >> 20);
 #else
-    g_mem = mmap(NULL, GUEST_SPACE + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (g_mem == MAP_FAILED) { perror("mmap 4GiB guest space"); exit(1); }
+    g_mem = mmap(NULL, (size_t)(GUEST_SPACE + 0x10000), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (g_mem == MAP_FAILED) { perror("mmap guest space"); exit(1); }
 #endif
     memset(c, 0, sizeof *c);
     c->esp = GUEST_STACK_TOP;

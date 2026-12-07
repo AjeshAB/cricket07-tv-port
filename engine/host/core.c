@@ -13,78 +13,170 @@ char g_game_root[1024];
 char g_user_root[1024];
 
 /* ------------------------------------------------------------------ guest heap
- * Lives entirely in guest memory so the game can hold pointers into it. 16-byte header before each
- * block: [size][magic][0][0]. Size classes in 16-byte steps up to 4 KiB; larger blocks go on a list.
+ * Lives entirely in guest memory so the game can hold pointers into it. Blocks are contiguous from
+ * HEAP_LO to g_heap_top, each with a 16-byte header before its payload:
+ *     [size][magic][prev_size][0]
+ * size: payload bytes (multiple of 16); magic: HEAP_MAGIC allocated, HEAP_FREE free; prev_size: the
+ * payload size of the block before (0 for the first), so a freed block can merge with both
+ * neighbours. A free block keeps its list links in its first two payload words.
+ *
+ * Free blocks sit in size bins (exact 16-byte steps to 1 KiB, then 4 per power of two), are split
+ * when much larger than the request, merged with free neighbours when freed, and the block at the
+ * top is given back (g_heap_top drops), which on 32-bit builds returns it to the pool shared with
+ * VirtualAlloc. The first version had exact-size lists only and no merging: a match on a TV box grew
+ * the heap past 450 MB and aborted ("guest heap exhausted") in the team-select screen.
  */
 
 #define HEAP_LO GUEST_HEAP_BASE
 #define HEAP_HI GUEST_HEAP_HI
 #define HEAP_MAGIC 0x4EA911C8u
-#define NCLASS 256
+#define HEAP_FREE  0x4EA9F7EEu
 static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_heap_top = HEAP_LO;
-static uint32_t g_free[NCLASS + 1];  /* singly linked through the first payload word */
+#ifdef RC_SHARED_POOL
+static uint32_t g_valloc_bot;   /* lowest VirtualAlloc'd address so far; 0 until the first one */
+#define HEAP_LIMIT (g_valloc_bot ? g_valloc_bot : GUEST_VALLOC_HI)
+#else
+#define HEAP_LIMIT HEAP_HI
+#endif
+static uint32_t g_last_hdr;     /* header of the block that ends at g_heap_top; 0 if none */
+static uint32_t g_heap_free_bytes;
+
+#define NBIN 160
+static uint32_t g_bin[NBIN];    /* payload addresses, doubly linked: [a] = next, [a+4] = prev */
 
 static uint32_t round16(uint32_t n) { return (n + 15) & ~15u; }
 
-uint32_t heap_alloc(uint32_t size, int zero) {
-    uint32_t sz = round16(size ? size : 1), a = 0;
-    pthread_mutex_lock(&g_heap_lock);
-    uint32_t cls = sz / 16;
-    if (cls <= NCLASS && g_free[cls]) {
-        a = g_free[cls];
-        g_free[cls] = R32(a);
-    } else if (cls > NCLASS) {  /* first fit among large free blocks */
-        uint32_t prev = 0, p = g_free[0];
-        while (p && R32(p - 16) < sz) { prev = p; p = R32(p); }
-        if (p) {
-            a = p;
-            if (prev) W32(prev, R32(p)); else g_free[0] = R32(p);
-            sz = R32(p - 16);
-        }
+static int bin_of(uint32_t sz) {
+    if (sz <= 1024) return (int)(sz >> 4);                 /* 1..64 */
+    int l = 31 - __builtin_clz(sz);                         /* 10..31 */
+    int q = (int)((sz >> (l - 2)) & 3);
+    int b = 65 + (l - 10) * 4 + q;
+    return b < NBIN ? b : NBIN - 1;
+}
+#define HSZ(a)   R32((a) - 16)
+#define HMAG(a)  R32((a) - 12)
+#define HPREV(a) R32((a) - 8)
+
+static void bin_unlink(uint32_t a) {
+    uint32_t n = R32(a), p = R32(a + 4);
+    if (p) W32(p, n); else g_bin[bin_of(HSZ(a))] = n;
+    if (n) W32(n + 4, p);
+    g_heap_free_bytes -= HSZ(a);
+}
+static void bin_insert(uint32_t a) {
+    int b = bin_of(HSZ(a));
+    W32(a, g_bin[b]);
+    W32(a + 4, 0);
+    if (g_bin[b]) W32(g_bin[b] + 4, a);
+    g_bin[b] = a;
+    HMAG(a) == HEAP_FREE ? (void)0 : W32(a - 12, HEAP_FREE);
+    g_heap_free_bytes += HSZ(a);
+}
+/* the block after a, or 0 if a is the top block */
+static uint32_t blk_next(uint32_t a) { uint32_t n = a + HSZ(a) + 16; return n - 16 < g_heap_top ? n : 0; }
+static uint32_t blk_prev(uint32_t a) { return a - 16 == HEAP_LO ? 0 : a - 16 - HPREV(a); }
+static void set_size(uint32_t a, uint32_t sz) {
+    W32(a - 16, sz);
+    uint32_t n = blk_next(a);
+    if (n) W32(n - 8, sz);
+}
+
+/* free block a (already unlinked), at least sz: cut the tail off into a new free block if worth it */
+static void blk_split(uint32_t a, uint32_t sz) {
+    uint32_t have = HSZ(a);
+    if (have < sz + 64) return;
+    uint32_t r = a + sz + 16;            /* payload of the remainder */
+    W32(r - 16, have - sz - 16);
+    W32(r - 8, sz);
+    W32(r - 4, 0);
+    uint32_t n = blk_next(a);            /* computed from the old size: the block after the remainder */
+    if (n) W32(n - 8, have - sz - 16);
+    else g_last_hdr = r - 16;
+    W32(a - 16, sz);
+    W32(r - 12, 0);
+    bin_insert(r);
+}
+
+static uint32_t heap_take(uint32_t sz) {
+    for (int b = bin_of(sz); b < NBIN; b++) {
+        uint32_t best = 0;
+        for (uint32_t p = g_bin[b], k = 0; p && k < 32; p = R32(p), k++)
+            if (HSZ(p) >= sz && (!best || HSZ(p) < HSZ(best))) { best = p; if (HSZ(p) == sz) break; }
+        if (best) { bin_unlink(best); blk_split(best, sz); return best; }
     }
+    return 0;
+}
+
+uint32_t heap_alloc(uint32_t size, int zero) {
+    uint32_t sz = round16(size ? size : 1);
+    if (sz < 16) sz = 16;
+    pthread_mutex_lock(&g_heap_lock);
+    uint32_t a = heap_take(sz);
     if (!a) {
-        if (g_heap_top + 16 + sz > HEAP_HI) {
+        if ((uint64_t)g_heap_top + 16 + sz > HEAP_LIMIT) {
             pthread_mutex_unlock(&g_heap_lock);
-            fprintf(stderr, "guest heap exhausted (%u bytes requested)\n", size);
+            fprintf(stderr, "guest heap exhausted (%u bytes requested, heap %u MB of which %u MB free, limit %08x)\n",
+                    size, (g_heap_top - HEAP_LO) >> 20, g_heap_free_bytes >> 20, HEAP_LIMIT);
             abort();
         }
         a = g_heap_top + 16;
-        g_heap_top += 16 + sz;
         W32(a - 16, sz);
+        W32(a - 8, g_last_hdr ? R32(g_last_hdr) : 0);
+        W32(a - 4, 0);
+        g_last_hdr = a - 16;
+        g_heap_top += 16 + sz;
     }
     W32(a - 12, HEAP_MAGIC);
     pthread_mutex_unlock(&g_heap_lock);
-    if (zero) memset(HP(a), 0, R32(a - 16));
+    if (zero) memset(HP(a), 0, HSZ(a));
     return a;
 }
 
 void heap_free(uint32_t a) {
     if (!a) return;
-    if (a < HEAP_LO || a >= HEAP_HI || R32(a - 12) != HEAP_MAGIC) {
+    if (a < HEAP_LO + 16 || a >= HEAP_HI || (a & 15) || HMAG(a) != HEAP_MAGIC) {
         LOG("[heap] free of non-heap pointer %08x ignored\n", a);
         return;
     }
     pthread_mutex_lock(&g_heap_lock);
-    W32(a - 12, 0);
-    uint32_t cls = R32(a - 16) / 16;
-    if (cls > NCLASS) cls = 0;
-    W32(a, g_free[cls]);
-    g_free[cls] = a;
+    W32(a - 12, HEAP_FREE);
+    uint32_t n = blk_next(a);
+    if (n && HMAG(n) == HEAP_FREE) {                 /* merge the next block in */
+        bin_unlink(n);
+        int top = !blk_next(n);
+        set_size(a, HSZ(a) + 16 + HSZ(n));
+        if (top) g_last_hdr = a - 16;
+    }
+    uint32_t p = blk_prev(a);
+    if (p && HMAG(p) == HEAP_FREE) {                 /* merge into the previous block */
+        bin_unlink(p);
+        int top = !blk_next(a);
+        set_size(p, HSZ(p) + 16 + HSZ(a));
+        if (top) g_last_hdr = p - 16;
+        a = p;
+    }
+    if (!blk_next(a)) {                              /* top block: give it back */
+        g_heap_top = a - 16;
+        g_last_hdr = a - 16 == HEAP_LO ? 0 : blk_prev(a) - 16;
+    } else {
+        bin_insert(a);
+    }
     pthread_mutex_unlock(&g_heap_lock);
 }
 
 uint32_t heap_size(uint32_t a) {
-    return (a >= HEAP_LO && a < HEAP_HI && R32(a - 12) == HEAP_MAGIC) ? R32(a - 16) : 0;
+    return (a >= HEAP_LO + 16 && a < HEAP_HI && !(a & 15) && HMAG(a) == HEAP_MAGIC) ? HSZ(a) : 0;
 }
 
 uint32_t heap_realloc(uint32_t a, uint32_t size, int zero) {
     if (!a) return heap_alloc(size, zero);
     uint32_t old = heap_size(a);
+    if (!old) return heap_alloc(size, zero);
     if (round16(size) <= old) return a;
     uint32_t b = heap_alloc(size, 0);
     memcpy(HP(b), HP(a), old);
-    if (zero) memset(HP(b + old), 0, R32(b - 16) - old);
+    if (zero) memset(HP(b + old), 0, HSZ(b) - old);
     heap_free(a);
     return b;
 }
@@ -96,6 +188,20 @@ static uint32_t g_valloc_top = VALLOC_LO;
 uint32_t guest_valloc(uint32_t size) {
     size = (size + 0xffff) & ~0xffffu;  /* Windows allocation granularity */
     pthread_mutex_lock(&g_heap_lock);
+#ifdef RC_SHARED_POOL
+    {   /* downward from the top of the window, towards the heap (under the same lock) */
+        uint32_t top = g_valloc_bot ? g_valloc_bot : GUEST_VALLOC_HI;
+        if (size > top || top - size < g_heap_top + (8u << 20)) {   /* leave the heap 8 MB to breathe */
+            pthread_mutex_unlock(&g_heap_lock);
+            fprintf(stderr, "[mem] guest window full: VirtualAlloc of %u KB failed (heap %u MB, valloc %u MB)\n",
+                    size >> 10, (g_heap_top - HEAP_LO) >> 20, (GUEST_VALLOC_HI - top) >> 20);
+            return 0;
+        }
+        g_valloc_bot = top - size;
+        pthread_mutex_unlock(&g_heap_lock);
+        return g_valloc_bot;   /* never handed out before, so still zero */
+    }
+#endif
     uint32_t a = g_valloc_top;
     if (a + size > VALLOC_HI) { pthread_mutex_unlock(&g_heap_lock); return 0; }
     g_valloc_top += size;
@@ -103,11 +209,21 @@ uint32_t guest_valloc(uint32_t size) {
     return a;  /* never handed out before, so still zero */
 }
 
+#ifdef RC_SHARED_POOL
+void guest_mem_ranges(uint32_t r[4]) {
+    r[0] = HEAP_LO; r[1] = g_heap_top; r[2] = g_valloc_bot ? g_valloc_bot : GUEST_VALLOC_HI; r[3] = GUEST_VALLOC_HI;
+}
+void guest_mem_stats(uint32_t *heap_used, uint32_t *valloc_used) {
+    *heap_used = g_heap_top - HEAP_LO;
+    *valloc_used = GUEST_VALLOC_HI - (g_valloc_bot ? g_valloc_bot : GUEST_VALLOC_HI);
+}
+#else
 void guest_mem_ranges(uint32_t r[4]) { r[0] = HEAP_LO; r[1] = g_heap_top; r[2] = VALLOC_LO; r[3] = g_valloc_top; }
 void guest_mem_stats(uint32_t *heap_used, uint32_t *valloc_used) {
     *heap_used = g_heap_top - HEAP_LO;
     *valloc_used = g_valloc_top - VALLOC_LO;
 }
+#endif
 
 uint32_t guest_strdup(const char *s) {
     uint32_t a = heap_alloc((uint32_t)strlen(s) + 1, 0);
@@ -267,13 +383,29 @@ int deterministic(void) {
 }
 int on_game_thread(void) { return t_self == &g_main_thread; }
 
+#ifdef __ANDROID__
+#include "android_pause.h"
+#endif
+
 double guest_seconds(void) {
-    if (!deterministic()) return host_seconds();
+    if (!deterministic()) {
+#ifdef __ANDROID__
+        return android_guest_seconds();
+#else
+        return host_seconds();
+#endif
+    }
     if (on_game_thread()) g_det_reads++;
     return 60.0 + (double)__atomic_add_fetch(&g_vtime_us, 1, __ATOMIC_RELAXED) * 1e-6;
 }
 double guest_peek_seconds(void) {   /* the game's clock without advancing it */
-    if (!deterministic()) return host_seconds();
+    if (!deterministic()) {
+#ifdef __ANDROID__
+        return android_guest_seconds();
+#else
+        return host_seconds();
+#endif
+    }
     return 60.0 + (double)__atomic_load_n(&g_vtime_us, __ATOMIC_RELAXED) * 1e-6;
 }
 uint64_t guest_time_100ns(void) {

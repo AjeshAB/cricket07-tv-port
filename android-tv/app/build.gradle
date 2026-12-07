@@ -1,0 +1,38 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.micky.games'
+    compileSdk 36
+
+    defaultConfig {
+        // Separate from the phone app so both can be installed; the Java package stays
+        // com.micky.games because libcricket.so's JNI symbols are bound to that class name.
+        applicationId 'com.micky.games.cricket07tv'
+        minSdk 26          // engine/build_android.sh API level
+        targetSdk 36
+        versionCode 1
+        versionName '1.0-tv'
+        // 64-bit phones/TVs and the many TV boxes with a 32-bit userspace (e.g. JioSTB, older Shields
+        // run 64-bit; Amlogic budget boxes often do not). scripts/build_apk.sh stages both.
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false   // SDL looks up its Java methods by name from native code
+            // Sign with your own key: see README. Falls back to the debug key so a local build installs.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs { useLegacyPackaging true }   // extract .so files; the 16 KB-aligned lib loads either way
+    }
+}

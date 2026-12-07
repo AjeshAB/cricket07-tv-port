@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 #define W(name) static void w_##name(CPU *c)
 
@@ -738,7 +739,11 @@ W(CreateThread) {
     pthread_t pt;
     pthread_attr_t at;
     pthread_attr_init(&at);
+#ifdef RC_GUEST_COMPACT
+    pthread_attr_setstacksize(&at, 32u << 20);  /* 32-bit host: address space is scarce */
+#else
     pthread_attr_setstacksize(&at, 64u << 20);  /* host stack: recompiled frames are large (more so in wasm) */
+#endif
     pthread_create(&pt, &at, thread_main, ts);
     pthread_detach(pt);
     LOG("[kernel32] CreateThread(start=%08x param=%08x flags=%x) -> handle %x tid %x\n", start, param, flags, h, t->id);
@@ -1018,6 +1023,23 @@ W(MapViewOfFile) {
     fstat(m->fd, &st);
     uint32_t off = ARG(3), len = ARG(4) ? ARG(4) : (uint32_t)st.st_size - off;
     uint32_t a = guest_valloc(len);
+    if (!a) { fprintf(stderr, "[file] MapViewOfFile: out of guest address space (%u bytes)\n", len); RET(5, 0); }
+#ifndef __EMSCRIPTEN__
+    /* Natively, map the file over the view instead of reading it in. The ~600 MB of archives the
+       game maps then live in the page cache, which the kernel can drop and re-read, rather than in
+       anonymous memory -- the difference between loading and being killed on a 2 GB TV box. Only the
+       part inside the file is mapped (whole pages past EOF would fault); the rest stays zero.
+       MAP_PRIVATE: a stray write changes this process's copy, never the file. Offsets of real views
+       are multiples of the 64 KB allocation granularity, so page alignment is a formality. */
+    if (((off_t)off & (sysconf(_SC_PAGESIZE) - 1)) == 0 && (off_t)off < st.st_size) {
+        uint32_t flen = (off_t)off + len > st.st_size ? (uint32_t)(st.st_size - off) : len;
+        void *p = mmap(HP(a), flen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, m->fd, (off_t)off);
+        if (p == (void *)HP(a)) {
+            LOG("[file] MapViewOfFile(%u bytes, mapped %u) -> %08x\n", len, flen, a);
+            RET(5, a);
+        }
+    }
+#endif
     /* copy-in (views are only read by the game); loop: a single read may come back short */
     uint32_t got = 0;
     while (got < len) {

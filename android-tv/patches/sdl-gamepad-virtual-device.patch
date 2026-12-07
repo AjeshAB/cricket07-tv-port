@@ -1,0 +1,86 @@
+SDL 2.32.10 SDLActivity.java: route controller buttons that arrive from a virtual input device
+(id -1, as re-injected by some TV firmwares and key-filtering apps) to the real game controller,
+so the game still sees them. Applied by scripts/setup_deps.sh.
+
+--- a/SDLActivity.java
++++ b/SDLActivity.java
+@@ -1309,6 +1309,52 @@
+         }
+ 
+         return event.isPrintingKey() || event.getKeyCode() == KeyEvent.KEYCODE_SPACE;
++    }
++
++    private static int sRedirectLogs;
++
++    /** The keycodes an Xbox 360 controller's buttons produce on Android. */
++    private static boolean isXboxButton(int keyCode) {
++        switch (keyCode) {
++            case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_BUTTON_B:
++            case KeyEvent.KEYCODE_BUTTON_X: case KeyEvent.KEYCODE_BUTTON_Y:
++            case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_R1:
++            case KeyEvent.KEYCODE_BUTTON_L2: case KeyEvent.KEYCODE_BUTTON_R2:
++            case KeyEvent.KEYCODE_BUTTON_THUMBL: case KeyEvent.KEYCODE_BUTTON_THUMBR:
++            case KeyEvent.KEYCODE_BUTTON_SELECT: case KeyEvent.KEYCODE_BUTTON_START:
++            case KeyEvent.KEYCODE_BUTTON_MODE:
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    private static boolean isDpadKey(int keyCode) {
++        return keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
++            || keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
++            || keyCode == KeyEvent.KEYCODE_DPAD_CENTER;
++    }
++
++    /** The physical game controller SDL knows about that most looks like the one in your hands:
++     *  a real (non-virtual) gamepad + joystick, preferring known controller makers and avoiding
++     *  phone-remote apps' virtual pads ("MobileRemote"). -1 if there is none. */
++    private static int realGamepadDevice() {
++        int best = -1, bestScore = 0;
++        for (int id : InputDevice.getDeviceIds()) {
++            InputDevice d = InputDevice.getDevice(id);
++            if (d == null || d.isVirtual() || !SDLControllerManager.isDeviceSDLJoystick(id)) continue;
++            int src = d.getSources();
++            if ((src & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD
++                    || (src & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) continue;
++            String name = d.getName() == null ? "" : d.getName().toLowerCase(java.util.Locale.ROOT);
++            int vendor = d.getVendorId(), score = 1;
++            if (vendor == 0x045e || vendor == 0x054c || vendor == 0x057e || vendor == 0x2dc8 || vendor == 0x0e6f
++                    || vendor == 0x24c6 || vendor == 0x046d) score += 4;   // Microsoft, Sony, Nintendo, 8BitDo, PDP, PowerA, Logitech
++            if (name.contains("box") || name.contains("controller") || name.contains("gamepad") || name.contains("pad")) score += 2;
++            if (name.contains("remote")) score -= 3;
++            if (score > bestScore) { bestScore = score; best = id; }
++        }
++        return best;
+     }
+ 
+     public static boolean handleKeyEvent(View v, int keyCode, KeyEvent event, InputConnection ic) {
+@@ -1335,6 +1381,26 @@
+         // Furthermore, it's possible a game controller has SOURCE_KEYBOARD and
+         // SOURCE_JOYSTICK, while its key events arrive from the keyboard source
+         // So, retrieve the device itself and check all of its sources
++        // cricket07 TV: some TV firmwares (JioSTB) intercept a game controller's buttons and re-inject
++        // them from a virtual device (id -1, source GAMEPAD|KEYBOARD). SDL can't tie those to any
++        // joystick, so they'd become unknown keyboard keys and the game would never see the button.
++        // Hand them to the real controller instead.
++        // Xbox 360 buttons are taken by keycode whatever source the re-injected event claims (key
++        // filtering apps may strip SOURCE_GAMEPAD); the D-pad only when it says it is a gamepad, so
++        // the TV remote's arrows stay arrows.
++        boolean gamepadSource = (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
++                || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
++        if (!SDLControllerManager.isDeviceSDLJoystick(deviceId)
++                && (isXboxButton(keyCode) || (gamepadSource && isDpadKey(keyCode)))) {
++            int real = realGamepadDevice();
++            if (real != -1) {
++                if (sRedirectLogs < 3) {
++                    sRedirectLogs++;
++                    Log.v("SDL", "gamepad key " + keyCode + " from virtual device " + deviceId + " -> controller " + real);
++                }
++                deviceId = real;
++            }
++        }
+         if (SDLControllerManager.isDeviceSDLJoystick(deviceId)) {
+             // Note that we process events with specific key codes here
+             if (event.getAction() == KeyEvent.ACTION_DOWN) {

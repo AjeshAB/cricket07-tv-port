@@ -4,7 +4,10 @@
  * texcoord or texbem), two colour inputs (v0 diffuse, v1 specular), two temporaries (r0 = output)
  * and eight constants. Arithmetic results are clamped to [-1, 1] as on period hardware; r0 is
  * saturated at the end. Co-issued instructions (rgb + alpha pairs) read their sources before either
- * writes. The generated function plugs into the shared WGSL header in render_wgpu.c. */
+ * writes. The generated function plugs into the shared WGSL header in render_wgpu.c.
+ *
+ * ps_to_glsl() emits the same program as GLSL ES 3.00 for the OpenGL ES executor (render_gles.c),
+ * whose header declares the same names (u, i, tex0-3, alpha_ok, saturate). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +35,12 @@ static void fmt_float(char *o, size_t n, float f) {
 
 typedef struct { float v[4]; int set; } Def;
 
+/* output language: 0 WGSL, 1 GLSL ES 3.00 (set by the two entry points; translation is single-threaded) */
+static int g_gl;
+#define V4 (g_gl ? "vec4" : "vec4<f32>")
+#define V3 (g_gl ? "vec3" : "vec3<f32>")
+#define V2 (g_gl ? "vec2" : "vec2<f32>")
+
 /* source operand -> WGSL expression */
 static void src_expr(char *out, size_t n, uint32_t t, const Def *defs) {
     uint32_t type = (t >> 28) & 7, num = t & 0x1FFF, swz = (t >> 16) & 0xFF, mod = (t >> 24) & 0xF;
@@ -43,11 +52,11 @@ static void src_expr(char *out, size_t n, uint32_t t, const Def *defs) {
         if (num < 8 && defs[num].set) {
             char a[4][32];
             for (int k = 0; k < 4; k++) fmt_float(a[k], sizeof a[k], defs[num].v[k]);
-            snprintf(base, sizeof base, "vec4<f32>(%s, %s, %s, %s)", a[0], a[1], a[2], a[3]);
+            snprintf(base, sizeof base, "%s(%s, %s, %s, %s)", V4, a[0], a[1], a[2], a[3]);
         } else snprintf(base, sizeof base, "u.psc[%u]", num & 7);
         break;
     case 3: snprintf(base, sizeof base, "t%u", num & 3); break;
-    default: snprintf(base, sizeof base, "vec4<f32>(0.0)"); break;
+    default: snprintf(base, sizeof base, "%s(0.0)", V4); break;
     }
     char sw[96];
     if (swz == 0xE4) snprintf(sw, sizeof sw, "%s", base);
@@ -57,11 +66,11 @@ static void src_expr(char *out, size_t n, uint32_t t, const Def *defs) {
     }
     switch (mod) {
     case 1: snprintf(out, n, "(-%s)", sw); break;
-    case 2: snprintf(out, n, "(%s - vec4<f32>(0.5))", sw); break;
-    case 3: snprintf(out, n, "(vec4<f32>(0.5) - %s)", sw); break;
-    case 4: snprintf(out, n, "(%s * 2.0 - vec4<f32>(1.0))", sw); break;
-    case 5: snprintf(out, n, "(vec4<f32>(1.0) - %s * 2.0)", sw); break;
-    case 6: snprintf(out, n, "(vec4<f32>(1.0) - %s)", sw); break;
+    case 2: snprintf(out, n, "(%s - %s(0.5))", sw, V4); break;
+    case 3: snprintf(out, n, "(%s(0.5) - %s)", V4, sw); break;
+    case 4: snprintf(out, n, "(%s * 2.0 - %s(1.0))", sw, V4); break;
+    case 5: snprintf(out, n, "(%s(1.0) - %s * 2.0)", V4, sw); break;
+    case 6: snprintf(out, n, "(%s(1.0) - %s)", V4, sw); break;
     case 7: snprintf(out, n, "(%s * 2.0)", sw); break;
     case 8: snprintf(out, n, "(%s * -2.0)", sw); break;
     default: snprintf(out, n, "%s", sw); break;
@@ -77,7 +86,23 @@ static const char *dst_name(uint32_t t, char *buf, size_t n) {
 /* Returns a malloc'd WGSL fragment entry point `fs`, or NULL if the shader uses something
    unsupported (the caller then falls back to the fixed-function stage). `cube_mask` reports which
    texture stages are sampled as cube maps (not supported yet: such shaders are rejected). */
+static char *ps_translate(const uint32_t *code, uint32_t n, char *why, size_t why_n);
 char *ps_to_wgsl(const uint32_t *code, uint32_t n, char *why, size_t why_n) {
+    g_gl = 0;
+    return ps_translate(code, n, why, why_n);
+}
+char *ps_to_glsl(const uint32_t *code, uint32_t n, char *why, size_t why_n) {
+    g_gl = 1;
+    return ps_translate(code, n, why, why_n);
+}
+
+/* texture sample of stage s at coordinate expression uv */
+static void sample(char *o, size_t n, uint32_t s, const char *uv) {
+    if (g_gl) snprintf(o, n, "texture(tex%u, %s)", s, uv);
+    else snprintf(o, n, "textureSample(tex%u, smp%u, %s)", s, s, uv);
+}
+
+static char *ps_translate(const uint32_t *code, uint32_t n, char *why, size_t why_n) {
     if (!n || (code[0] != 0xFFFF0101u && code[0] != 0xFFFF0100u)) {
         snprintf(why, why_n, "version %08x", n ? code[0] : 0);
         return NULL;
@@ -104,6 +129,15 @@ char *ps_to_wgsl(const uint32_t *code, uint32_t n, char *why, size_t why_n) {
     }
 
     Buf b = { 0 };
+    if (g_gl)
+        put(&b, "void main() {\n"
+                "  VO i = vin();\n"
+                "  vec4 r0 = vec4(0.0); vec4 r1 = vec4(0.0);\n"
+                "  vec4 t0 = vec4(0.0); vec4 t1 = vec4(0.0); vec4 t2 = vec4(0.0); vec4 t3 = vec4(0.0);\n"
+                "  vec4 v0 = i.diffuse; vec4 v1 = i.specular;\n"
+                "  bool kill = false;\n"
+                "  float pad0 = 0.0; float pad1 = 0.0;\n");
+    else
     put(&b, "@fragment fn fs(i: VO) -> @location(0) vec4<f32> {\n"
             "  var r0 = vec4<f32>(0.0); var r1 = vec4<f32>(0.0);\n"
             "  var t0 = vec4<f32>(0.0); var t1 = vec4<f32>(0.0); var t2 = vec4<f32>(0.0); var t3 = vec4<f32>(0.0);\n"
@@ -129,21 +163,29 @@ char *ps_to_wgsl(const uint32_t *code, uint32_t n, char *why, size_t why_n) {
             uint32_t s = op == 64 || op == 65 || op == 66 ? 0 : code[i++];
             uint32_t m = s & 3;
             if (op == 76) i++;   /* texm3x3spec: eye-ray constant */
+            char sm[400], uv[300];
             switch (op) {
-            case 64: put(&b, "  t%u = vec4<f32>(clamp(i.tc%u.xyz, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);\n", dnum, dnum); break;
-            case 65: put(&b, "  kill = kill || any(i.tc%u.xyz < vec3<f32>(0.0));\n", dnum); break;
-            case 66: put(&b, "  t%u = textureSample(tex%u, smp%u, i.tc%u.xy);\n", dnum, dnum, dnum, dnum); break;
-            case 67: case 68:
-                put(&b, "  t%u = textureSample(tex%u, smp%u, i.tc%u.xy + vec2<f32>(u.bem[%u].x * t%u.x + u.bem[%u].z * t%u.y, "
-                        "u.bem[%u].y * t%u.x + u.bem[%u].w * t%u.y));\n", dnum, dnum, dnum, dnum, dnum, m, dnum, m, dnum, m, dnum, m);
-                if (op == 68) put(&b, "  t%u = vec4<f32>(t%u.xyz * saturate(t%u.z * u.bel[%u].x + u.bel[%u].y), t%u.w);\n",
-                                  dnum, dnum, m, dnum, dnum, dnum);
+            case 64: put(&b, "  t%u = %s(clamp(i.tc%u.xyz, %s(0.0), %s(1.0)), 1.0);\n", dnum, V4, dnum, V3, V3); break;
+            case 65:
+                if (g_gl) put(&b, "  kill = kill || any(lessThan(i.tc%u.xyz, vec3(0.0)));\n", dnum);
+                else put(&b, "  kill = kill || any(i.tc%u.xyz < vec3<f32>(0.0));\n", dnum);
                 break;
-            case 69: put(&b, "  t%u = textureSample(tex%u, smp%u, t%u.wx);\n", dnum, dnum, dnum, m); break;
-            case 70: put(&b, "  t%u = textureSample(tex%u, smp%u, t%u.yz);\n", dnum, dnum, dnum, m); break;
+            case 66:
+                snprintf(uv, sizeof uv, "i.tc%u.xy", dnum);
+                sample(sm, sizeof sm, dnum, uv); put(&b, "  t%u = %s;\n", dnum, sm); break;
+            case 67: case 68:
+                snprintf(uv, sizeof uv, "i.tc%u.xy + %s(u.bem[%u].x * t%u.x + u.bem[%u].z * t%u.y, "
+                         "u.bem[%u].y * t%u.x + u.bem[%u].w * t%u.y)", dnum, V2, dnum, m, dnum, m, dnum, m, dnum, m);
+                sample(sm, sizeof sm, dnum, uv); put(&b, "  t%u = %s;\n", dnum, sm);
+                if (op == 68) put(&b, "  t%u = %s(t%u.xyz * saturate(t%u.z * u.bel[%u].x + u.bel[%u].y), t%u.w);\n",
+                                  dnum, V4, dnum, m, dnum, dnum, dnum);
+                break;
+            case 69: snprintf(uv, sizeof uv, "t%u.wx", m); sample(sm, sizeof sm, dnum, uv); put(&b, "  t%u = %s;\n", dnum, sm); break;
+            case 70: snprintf(uv, sizeof uv, "t%u.yz", m); sample(sm, sizeof sm, dnum, uv); put(&b, "  t%u = %s;\n", dnum, sm); break;
             case 71: put(&b, "  pad0 = dot(i.tc%u.xyz, t%u.xyz);\n", dnum, m); break;
-            case 72: put(&b, "  t%u = textureSample(tex%u, smp%u, vec2<f32>(pad0, dot(i.tc%u.xyz, t%u.xyz)));\n",
-                         dnum, dnum, dnum, dnum, m); break;
+            case 72:
+                snprintf(uv, sizeof uv, "%s(pad0, dot(i.tc%u.xyz, t%u.xyz))", V2, dnum, m);
+                sample(sm, sizeof sm, dnum, uv); put(&b, "  t%u = %s;\n", dnum, sm); break;
             case 73: put(&b, "  pad%d = dot(i.tc%u.xyz, t%u.xyz);\n", m3x3++ & 1, dnum, m); break;
             default:
                 free(b.s);
@@ -162,11 +204,17 @@ char *ps_to_wgsl(const uint32_t *code, uint32_t n, char *why, size_t why_n) {
         case 3: snprintf(e, sizeof e, "%s - %s", s[0], s[1]); break;
         case 4: snprintf(e, sizeof e, "%s * %s + %s", s[0], s[1], s[2]); break;
         case 5: snprintf(e, sizeof e, "%s * %s", s[0], s[1]); break;
-        case 8: snprintf(e, sizeof e, "vec4<f32>(dot((%s).xyz, (%s).xyz))", s[0], s[1]); break;
-        case 9: snprintf(e, sizeof e, "vec4<f32>(dot(%s, %s))", s[0], s[1]); break;
+        case 8: snprintf(e, sizeof e, "%s(dot((%s).xyz, (%s).xyz))", V4, s[0], s[1]); break;
+        case 9: snprintf(e, sizeof e, "%s(dot(%s, %s))", V4, s[0], s[1]); break;
         case 18: snprintf(e, sizeof e, "mix(%s, %s, %s)", s[2], s[1], s[0]); break;
-        case 80: snprintf(e, sizeof e, "select(%s, %s, (%s) > vec4<f32>(0.5))", s[2], s[1], s[0]); break;
-        case 88: snprintf(e, sizeof e, "select(%s, %s, (%s) >= vec4<f32>(0.0))", s[2], s[1], s[0]); break;
+        case 80:
+            if (g_gl) snprintf(e, sizeof e, "mix(%s, %s, greaterThan(%s, vec4(0.5)))", s[2], s[1], s[0]);
+            else snprintf(e, sizeof e, "select(%s, %s, (%s) > vec4<f32>(0.5))", s[2], s[1], s[0]);
+            break;
+        case 88:
+            if (g_gl) snprintf(e, sizeof e, "mix(%s, %s, greaterThanEqual(%s, vec4(0.0)))", s[2], s[1], s[0]);
+            else snprintf(e, sizeof e, "select(%s, %s, (%s) >= vec4<f32>(0.0))", s[2], s[1], s[0]);
+            break;
         default:
             free(b.s);
             snprintf(why, why_n, "opcode %u", op);
@@ -178,16 +226,23 @@ char *ps_to_wgsl(const uint32_t *code, uint32_t n, char *why, size_t why_n) {
         int sat = (d >> 20) & 1;
         char sc[32];
         fmt_float(sc, sizeof sc, scale);
-        put(&b, "  let a%d = %s((%s) * %s%s);\n", tmp, sat ? "saturate" : "clamp", e, sc,
-            sat ? "" : ", vec4<f32>(-1.0), vec4<f32>(1.0)");
+        put(&b, "  %s a%d = %s((%s) * %s%s);\n", g_gl ? "vec4" : "let", tmp, sat ? "saturate" : "clamp", e, sc,
+            sat ? "" : g_gl ? ", vec4(-1.0), vec4(1.0)" : ", vec4<f32>(-1.0), vec4<f32>(1.0)");
         uint32_t mask = (d >> 16) & 0xF;
         if (npending < 4)
-            snprintf(pending[npending++], sizeof pending[0], "  %s = select(%s, a%d, vec4<bool>(%s, %s, %s, %s));\n", dn, dn, tmp,
+            snprintf(pending[npending++], sizeof pending[0],
+                     g_gl ? "  %s = mix(%s, a%d, bvec4(%s, %s, %s, %s));\n" : "  %s = select(%s, a%d, vec4<bool>(%s, %s, %s, %s));\n", dn, dn, tmp,
                      mask & 1 ? "true" : "false", mask & 2 ? "true" : "false", mask & 4 ? "true" : "false",
                      mask & 8 ? "true" : "false");
         tmp++;
     }
     for (int k = 0; k < npending; k++) put(&b, "%s", pending[k]);
+    if (g_gl)
+        put(&b, "  vec4 o = saturate(r0);\n"
+                "  if (kill || !alpha_ok(o.a)) { discard; }\n"
+                "  frag = o;\n"
+                "}\n");
+    else
     put(&b, "  let o = saturate(r0);\n"
             "  if (kill || !alpha_ok(o.a)) { discard; }\n"
             "  return o;\n"

@@ -1,3 +1,44 @@
+# Cricket 07: Android TV port
+
+An Android TV build of **[cricket07-whymickywhy](https://github.com/mickykharbanda/cricket07-whymickywhy)**
+by Karan Singh (Micky). That project builds on
+[Dhaiwat Pandya's Cricket 07 browser port](https://github.com/Dhaiwat10/cricket07-browser).
+This fork adds an Android TV app and engine changes for cheap TV boxes. The original project's
+README follows below, unchanged.
+
+No game files are included. You need your own copy of Cricket 07.
+
+## What this fork adds
+
+- **Native OpenGL ES 3 renderer** (`engine/host/render_gles.c`). Vertex shaders run on the GPU
+  (vs.1.1 translated to GLSL), the game's vertex and index buffers stay on the GPU, and GL calls
+  run on their own thread.
+- **Xbox controller support.** The controller is picked out automatically from TV remotes and
+  phone-remote apps. Buttons that TV firmware or key-remapping apps re-inject from a virtual
+  device still reach the game (`android-tv/patches/`).
+- **TV launcher** you can use with a remote: a USB importer, render resolution, an FPS/CPU/GPU
+  overlay and 2-player mode.
+- **Stability.** A new guest heap allocator with coalescing (no more "heap exhausted"), plus
+  clean pause and resume on Home or input switching, without sound-restart loops.
+
+## Tested on
+
+| | |
+|---|---|
+| Device | JioSTB JMSD200A (Amlogic), Android 11, 2 GB RAM |
+| CPU / ABI | 4 × Cortex-A55 at 2.0 GHz, 32-bit userspace (`armeabi-v7a`) |
+| GPU | Mali-G31, OpenGL ES 3.2 |
+| Display | 1080p TV, game rendered at 720p |
+| Controller | Microsoft Xbox 360 controller (USB) |
+| In a match | about 30 fps (28–39), up from 4–10 fps before this work |
+
+## Build and install
+
+See **[android-tv/README.md](android-tv/README.md)**. Performance notes and profiling commands
+are in [android-tv/FPS_HANDOFF.md](android-tv/FPS_HANDOFF.md).
+
+---
+
 # Cricket 07 — The Micky Edit
 
 A personal landing page, playable browser shell, source download and AI customization kit by Karan Singh, also known online as Micky. Instagram: [@whymickywhy](https://www.instagram.com/whymickywhy/). X: [@mickykharbanda](https://x.com/mickykharbanda). Work: [Clearlyy](https://clearlyy.io). LinkedIn: [Karan Singh](https://www.linkedin.com/in/karansinghworks).

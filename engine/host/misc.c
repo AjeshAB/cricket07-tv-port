@@ -3,6 +3,9 @@
 
 #include <pthread.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include "android_pause.h"
+#endif
 
 #define W(name) static void w_##name(CPU *c)
 
@@ -153,6 +156,12 @@ static void *timer_main(void *arg) {
     }
     pthread_mutex_lock(&g_timer_lock);
     for (;;) {
+#ifdef __ANDROID__
+        /* Sound timers must not restore buffers while SDL audio is paused. */
+        pthread_mutex_unlock(&g_timer_lock);
+        android_guest_wait_active();
+        pthread_mutex_lock(&g_timer_lock);
+#endif
         int best = -1;
         for (int i = 0; i < 64; i++)
             if (g_timers[i].id && (best < 0 || g_timers[i].due < g_timers[best].due)) best = i;
@@ -204,7 +213,11 @@ W(timeSetEvent) {
         pthread_t pt;
         pthread_attr_t at;
         pthread_attr_init(&at);
+#ifdef RC_GUEST_COMPACT
+        pthread_attr_setstacksize(&at, 32u << 20);  /* 32-bit host: address space is scarce */
+#else
         pthread_attr_setstacksize(&at, 64u << 20);
+#endif
         pthread_create(&pt, &at, timer_main, NULL);
         pthread_detach(pt);
     }

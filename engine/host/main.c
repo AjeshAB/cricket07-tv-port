@@ -115,7 +115,11 @@ int rc_boot(const char *game) {
     /* Recompiled code nests one host frame per guest call, so give the game a generous host stack. */
     pthread_attr_t at;
     pthread_attr_init(&at);
+#ifdef RC_GUEST_COMPACT
+    pthread_attr_setstacksize(&at, 48u << 20);    /* 32-bit host: address space is shared with the guest */
+#else
     pthread_attr_setstacksize(&at, 256u << 20);
+#endif
     pthread_t th;
     pthread_create(&th, &at, game_main, NULL);
     if (getenv("RC_WATCHDOG")) {

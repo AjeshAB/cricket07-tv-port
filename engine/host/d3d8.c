@@ -379,7 +379,7 @@ W(dev_Present) {
         extern size_t g_gpu_tex_bytes;
         extern uint32_t g_gpu_bind_groups_made;
         fprintf(stderr, "[mem] guest heap %u MB, virtual allocations %u MB, GPU textures %zu MB, bind groups made %u\n",
-                hu >> 20, vu >> 20, g_gpu_tex_bytes >> 20, g_gpu_bind_groups_made);
+                hu >> 20, vu >> 20, __atomic_load_n(&g_gpu_tex_bytes, __ATOMIC_RELAXED) >> 20, g_gpu_bind_groups_made);
         last_t = now; last_f = d->frame;
     }
     if (g_render->present) g_render->present(d);
@@ -416,6 +416,7 @@ W(dev_CreateVolumeTexture) {
 static uint32_t create_buffer(int index, uint32_t len, uint32_t usage, uint32_t fvf_fmt, uint32_t pool) {
     Buffer *b = calloc(1, sizeof *b);
     b->index = index; b->size = len; b->usage = usage; b->fvf_or_format = fvf_fmt; b->pool = pool;
+    b->gpu_id = gpu_new_id();
     b->mem = heap_alloc(len + 16, 1);
     return com_new(index ? &IDirect3DIndexBuffer8_i : &IDirect3DVertexBuffer8_i,
                    index ? RT_INDEXBUFFER : RT_VERTEXBUFFER, b);

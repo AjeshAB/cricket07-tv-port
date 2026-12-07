@@ -7,22 +7,30 @@
 # (host/main_android.c). Only changed files are recompiled.
 #
 # NDK, SDL2 and WGPU override the toolchain and library locations. PROFILE=path/to/profile.h picks
-# the game profile, as for build.sh.
+# the game profile, as for build.sh. ABI=armeabi-v7a builds the 32-bit library instead, for the many
+# Android TV boxes that run a 32-bit userspace on a 64-bit CPU (`adb shell getprop
+# ro.product.cpu.abilist` without arm64-v8a); its SDL2/wgpu default to third_party/*-android-armeabi-v7a.
 set -e
 R=$(cd "$(dirname "$0")" && pwd)
 NDK=${NDK:?set NDK to your Android NDK folder (r27+)}
-SDL2=${SDL2:-$R/third_party/sdl2-android}        # include/ + lib/libSDL2.so for arm64-v8a
-WGPU=${WGPU:-$R/third_party/wgpu-android}        # include/ + lib/libwgpu_native.a for arm64
+ABI=${ABI:-arm64-v8a}
+case "$ABI" in
+arm64-v8a)   TRIPLE=aarch64-linux-android; SFX=; ARCHFLAGS= ;;
+armeabi-v7a) TRIPLE=armv7a-linux-androideabi; SFX=-$ABI
+             # clang ignores -frounding-math here; fesetround still takes effect at run time, and the
+             # browser build (no rounding modes at all) shows the game does not depend on it
+             ARCHFLAGS="-mfpu=neon -mthumb -Wno-unsupported-floating-point-opt" ;;
+*) echo "ABI must be arm64-v8a or armeabi-v7a"; exit 1 ;;
+esac
+SDL2=${SDL2:-$R/third_party/sdl2-android$SFX}    # include/ + lib/libSDL2.so for $ABI
+WGPU=${WGPU:-$R/third_party/wgpu-android$SFX}    # include/ + lib/libwgpu_native.a for $ABI
 API=${API:-26}                                   # matches the app's --min-sdk-version
-ABI=arm64-v8a
-TRIPLE=aarch64-linux-android
 
 HOST=$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)
 CC="$NDK/toolchains/llvm/prebuilt/$HOST/bin/clang"
 [ -x "$CC" ] || { echo "no clang at $CC"; exit 1; }
-TARGET="--target=$TRIPLE$API"
+TARGET="--target=$TRIPLE$API $ARCHFLAGS"
 
-PFLAG=; [ -n "$PROFILE" ] && PFLAG="-DRC_PROFILE=\"$(cd "$(dirname "$PROFILE")" && pwd)/$(basename "$PROFILE")\""
 OPT=${OPT:--O2}
 # -frounding-math: the x87 rounding mode is mirrored into the host FPU at runtime, as on the desktop.
 # -ffp-contract=off: aarch64 would otherwise fuse a*b+c into a single FMADD (one rounding). Neither
@@ -31,38 +39,61 @@ OPT=${OPT:--O2}
 FPFLAGS="-frounding-math -ffp-contract=off"
 OUT=out_all
 B="$R/build_android"
-mkdir -p "$B/obj" "$B/host" "$B/lib/$ABI"
+OBJ="$B/obj$SFX"; HOSTO="$B/host$SFX"     # per-ABI objects; arm64 keeps the original folders
+mkdir -p "$OBJ" "$HOSTO" "$B/lib/$ABI"
+# The profile is copied next to the objects and included by bare name: a -D carrying its absolute path
+# split apart at the first space when the checkout lives under a folder like "Game Files".
+PFLAG=; rm -f "$HOSTO/rc_profile.h"
+if [ -n "$PROFILE" ]; then cp "$PROFILE" "$HOSTO/rc_profile.h"; PFLAG='-DRC_PROFILE="rc_profile.h"'; fi
 cd "$R"
 [ -d "$OUT" ] || { echo "run build.sh (or the translator) first: it generates $OUT/"; exit 1; }
 CFLAGS="$TARGET $OPT $FPFLAGS -fPIC -w"
-export CC CFLAGS OUT B
+export CC CFLAGS OUT B OBJ
 
 # generated code: one object per translator output file, rebuilt when the source or flags change
 ls $OUT/*.c | while read f; do
     b=$(basename "$f" .c)
     h=$( (cat "$f"; echo "$CFLAGS") | shasum | cut -c1-40)
-    if [ ! -f "$B/obj/$b.o" ] || [ "$(cat "$B/obj/$b.hash" 2>/dev/null)" != "$h" ]; then echo "$f $b $h"; fi
-done | xargs -r -P 10 -L 1 sh -c '"$CC" $CFLAGS -Iruntime -I"$OUT" -c "$0" -o "$B/obj/$1.o" && echo "$2" > "$B/obj/$1.hash" && echo "  compiled $1"'
-for o in "$B"/obj/*.o; do [ -f "$OUT/$(basename "$o" .o).c" ] || rm -f "$o" "${o%.o}.hash"; done
+    if [ ! -f "$OBJ/$b.o" ] || [ "$(cat "$OBJ/$b.hash" 2>/dev/null)" != "$h" ]; then echo "$f $b $h"; fi
+done | xargs -r -P 10 -L 1 sh -c '"$CC" $CFLAGS -Iruntime -I"$OUT" -c "$0" -o "$OBJ/$1.o" && echo "$2" > "$OBJ/$1.hash" && echo "  compiled $1"'
+for o in "$OBJ"/*.o; do [ -f "$OUT/$(basename "$o" .o).c" ] || rm -f "$o" "${o%.o}.hash"; done
 
 # runtime
-"$CC" $CFLAGS -Iruntime -c runtime/runtime.c -o "$B/runtime.o"
-"$CC" $CFLAGS -Iruntime -c runtime/interp.c  -o "$B/interp.o"
+"$CC" $CFLAGS -Iruntime -c runtime/runtime.c -o "$HOSTO/runtime.rt.o"
+"$CC" $CFLAGS -Iruntime -c runtime/interp.c  -o "$HOSTO/interp.rt.o"
 
 # Windows API layer. window.c (Metal/Objective-C) and watch.c (mach exception ports) are macOS-only;
 # window_android.c and main_android.c replace them. main.c still provides rc_boot().
 for f in host/*.c; do
     case "$(basename "$f")" in window.c|watch.c|web.c) continue ;; esac
     "$CC" $TARGET $OPT $FPFLAGS -fPIC -Wall -Wno-unused-function -Wno-misleading-indentation \
-        -c -Iruntime -Ihost $PFLAG -I"$WGPU/include" -I"$SDL2/include" "$f" \
-        -o "$B/host/$(basename "$f" .c).o" || exit 1
+        -c -Iruntime -Ihost $PFLAG -I"$HOSTO" -I"$WGPU/include" -I"$SDL2/include" "$f" \
+        -o "$HOSTO/$(basename "$f" .c).o" || exit 1
 done
+
+# wgpu-native's static library carries Rust compiler-builtins' __aeabi_memcpy/memset family (armv7).
+# They are weak, but a definition in an archive still beats libc's, so every aligned copy the compiler
+# emits for the game code went through Rust's word-at-a-time loops instead of bionic's NEON ones:
+# about 16% of the game thread on a TV box's Cortex-A55. A copy with those symbols renamed keeps
+# wgpu on its own versions and gives everything else libc's.
+WGPU_A="$WGPU/lib/libwgpu_native.a"
+if [ "$ABI" = armeabi-v7a ]; then
+    FIXED="$HOSTO/libwgpu_native.libcmem.a"
+    if [ ! -f "$FIXED" ] || [ "$WGPU_A" -nt "$FIXED" ]; then
+        RENAMES=
+        for s in memcpy memcpy4 memcpy8 memmove memmove4 memmove8 memset memset4 memset8 memclr memclr4 memclr8; do
+            RENAMES="$RENAMES --redefine-sym=__aeabi_$s=__rust_cb_aeabi_$s"
+        done
+        "$NDK/toolchains/llvm/prebuilt/$HOST/bin/llvm-objcopy" $RENAMES "$WGPU_A" "$FIXED.tmp" && mv -f "$FIXED.tmp" "$FIXED" || exit 1
+    fi
+    WGPU_A="$FIXED"
+fi
 
 # One shared library: SDLActivity dlopens it and calls SDL_main.
 "$CC" $TARGET -shared -o "$B/lib/$ABI/libcricket.so.tmp" \
-    "$B"/runtime.o "$B"/interp.o "$B"/host/*.o "$B"/obj/*.o \
-    "$WGPU/lib/libwgpu_native.a" -L"$SDL2/lib" -lSDL2 \
-    -lm -lz -landroid -llog -lvulkan -ldl \
+    "$HOSTO"/*.o "$OBJ"/*.o \
+    "$WGPU_A" -L"$SDL2/lib" -lSDL2 \
+    -lm -lz -landroid -llog -lvulkan -lEGL -lGLESv3 -ldl $([ "$ABI" = armeabi-v7a ] && echo -latomic) \
     -Wl,--build-id=sha1 -Wl,-z,max-page-size=16384
 mv -f "$B/lib/$ABI/libcricket.so.tmp" "$B/lib/$ABI/libcricket.so"
 echo "built build_android/lib/$ABI/libcricket.so ($(du -h "$B/lib/$ABI/libcricket.so" | cut -f1))"

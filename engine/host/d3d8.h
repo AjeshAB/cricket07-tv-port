@@ -45,6 +45,7 @@ typedef struct Buffer {
     uint32_t size, usage, pool, fvf_or_format;
     uint32_t mem;
     uint32_t version;
+    uint32_t gpu_id; /* stable identity, never reuse guest addresses as cache keys */
     void *backend;
 } Buffer;
 

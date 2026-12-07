@@ -3,10 +3,22 @@
  * Implements the Direct3D backend interface by doing all CPU work here - expanding primitives to
  * lists, running vertex shaders, converting changed textures to RGBA, building uniforms and pipeline
  * keys - and emitting self-contained commands for the executor (render_wgpu.c). Natively every
- * command runs immediately; in the browser commands are queued per frame for the page's thread. */
+ * command normally runs immediately; Android GLES snapshots and queues to its GL worker,
+ * while browser commands are queued per frame for the page's thread. */
 #include "render.h"
 #include "render_cmd.h"
 #include "vshader.h"
+#include "render_geometry.h"
+#ifdef __ANDROID__
+#include "android_pause.h"
+#endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#include <sys/syscall.h>
+#endif
+#ifdef __ANDROID__
+int gles_retained_geometry(void);
+#endif
 
 #include <math.h>
 #include <sys/stat.h>
@@ -68,6 +80,148 @@ static void *cmd_alloc(uint32_t type, size_t size) {
     return h;
 }
 
+#ifdef __ANDROID__
+/* GLES submission worker (debug.cricket07.glthread=0 disables at startup). Every guest pointer in CMD_DRAW_VS is snapshotted
+   before the game resumes; chunks own those snapshots until execution finishes.
+   Bounded outstanding bytes/chunks/frames provide backpressure, including when
+   Android parks the worker at present. READBACK flushes and waits as before. */
+typedef struct Snapshot {
+    struct Snapshot *next;
+    uint32_t id, version, size;
+    uint64_t original;
+    uint8_t data[];
+} Snapshot;
+typedef struct RenderChunk {
+    struct RenderChunk *next;
+    uint8_t *commands;
+    size_t len, bytes;
+    Snapshot *snapshots;
+    int frame;
+} RenderChunk;
+static pthread_mutex_t g_queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_queue_cond = PTHREAD_COND_INITIALIZER;
+static RenderChunk *g_queue_head, *g_queue_tail;
+static size_t g_queue_bytes, g_snapshot_bytes;
+static unsigned g_queue_chunks, g_queue_frames;
+static Snapshot *g_snapshots;
+static int g_async, g_worker_ready, g_worker_ok, g_worker_started;
+static size_t g_snapshot_end;
+long g_render_game_tid;
+
+static void *render_worker(void *unused) {
+    (void)unused;
+    pthread_setname_np(pthread_self(), "CricketGL");
+    int ok = gpu_init_native();
+    pthread_mutex_lock(&g_queue_lock);
+    g_worker_ok = ok; g_worker_ready = 1;
+    pthread_cond_broadcast(&g_queue_cond);
+    for (;;) {
+        while (!g_queue_head) pthread_cond_wait(&g_queue_cond, &g_queue_lock);
+        RenderChunk *q = g_queue_head;
+        g_queue_head = q->next;
+        if (!g_queue_head) g_queue_tail = NULL;
+        pthread_mutex_unlock(&g_queue_lock);
+        for (size_t off = 0; off < q->len;) {
+            const CmdHdr *h = (const CmdHdr *)(q->commands + off);
+            gpu_exec(h); off += h->size;
+        }
+        free(q->commands);
+        Snapshot *p = q->snapshots;
+        while (p) { Snapshot *next = p->next; free(p); p = next; }
+        pthread_mutex_lock(&g_queue_lock);
+        g_queue_bytes -= q->bytes; g_queue_chunks--; g_queue_frames -= q->frame;
+        free(q);
+        pthread_cond_broadcast(&g_queue_cond);
+    }
+    return NULL;
+}
+static uint64_t snapshot_buffer(uint32_t id, uint32_t version, uint32_t size, uint64_t ptr) {
+    if (!ptr || !size) return ptr;
+    if (id) for (Snapshot *p = g_snapshots; p; p = p->next)
+        if (p->id == id && p->version == version && p->size == size && p->original == ptr)
+            return (uint64_t)(uintptr_t)p->data;
+    Snapshot *p = malloc(sizeof *p + (size_t)size);
+    if (!p) { fprintf(stderr, "[render] snapshot allocation failed\n"); abort(); }
+    p->id=id; p->version=version; p->size=size; p->original=ptr;
+    memcpy(p->data, (const void *)(uintptr_t)ptr, size);
+    p->next=g_snapshots; g_snapshots=p; g_snapshot_bytes += sizeof *p + size;
+    return (uint64_t)(uintptr_t)p->data;
+}
+static void snapshot_draw(CmdDrawVs *c) {
+    if (c->native_prim) {
+        c->index_ptr = snapshot_buffer(c->index_id,c->index_version,c->index_size,c->index_ptr);
+        Shader *sh=shader_get(c->vs);
+        uint32_t used=0;
+        for(int i=0;i<16;i++) {
+            int stream,type,offset;
+            if(!vs_input(sh,i,&stream,&type,&offset) || (used & (1u<<stream))) continue;
+            used |= 1u<<stream;
+            c->stream_ptr[stream] = snapshot_buffer(c->stream_id[stream],c->stream_version[stream],
+                                                   c->stream_size[stream],c->stream_ptr[stream]);
+        }
+    } else {
+        /* Copy only the referenced range; reset lo so the executor addresses it
+           from the start. Indices already refer to this same range. */
+        Shader *sh=shader_get(c->vs);
+        uint32_t used=0, range=c->hi-c->lo+1;
+        for(int i=0;i<16;i++) {
+            int stream,type,offset;
+            if(!vs_input(sh,i,&stream,&type,&offset) || (used & (1u<<stream))) continue;
+            used |= 1u<<stream;
+            if(!c->stream_ptr[stream] || !c->stream_stride[stream]) continue;
+            uint64_t size=(uint64_t)range*c->stream_stride[stream];
+            if(size>UINT32_MAX) abort();
+            c->stream_ptr[stream]=snapshot_buffer(0,0,(uint32_t)size,
+                c->stream_ptr[stream]+(uint64_t)c->lo*c->stream_stride[stream]);
+        }
+        c->lo=0;c->hi=range-1;
+    }
+}
+static void queue_flush(int frame) {
+    if (!g_cb_len) return;
+    RenderChunk *q=calloc(1,sizeof *q);
+    if(!q) abort();
+    q->commands=g_cb;q->len=g_cb_len;q->bytes=g_cb_cap+g_snapshot_bytes;
+    q->snapshots=g_snapshots;q->frame=frame;
+    pthread_mutex_lock(&g_queue_lock);
+    while(g_queue_chunks && (g_queue_bytes+q->bytes>(32u<<20) || g_queue_chunks>=8 ||
+                             (frame && g_queue_frames>=2)))
+        pthread_cond_wait(&g_queue_cond,&g_queue_lock);
+    if(g_queue_tail) g_queue_tail->next=q; else g_queue_head=q;
+    g_queue_tail=q;g_queue_bytes+=q->bytes;g_queue_chunks++;g_queue_frames+=frame;
+    pthread_cond_broadcast(&g_queue_cond);
+    pthread_mutex_unlock(&g_queue_lock);
+    g_cb=NULL;g_cb_len=g_cb_cap=0;g_snapshots=NULL;g_snapshot_bytes=0;g_snapshot_end=0;
+}
+static int render_init_android(void) {
+    g_render_game_tid=(long)syscall(SYS_gettid);
+    char v[PROP_VALUE_MAX]="";
+    __system_property_get("debug.cricket07.glthread",v);
+    const char *renderer=getenv("RC_RENDERER");
+    if((!v[0] || atoi(v)) && (!renderer || !strcmp(renderer,"gles") || !strcmp(renderer,"gl"))) {
+        pthread_t t;
+        pthread_mutex_lock(&g_queue_lock);
+        if (g_worker_started) {
+            while(!g_worker_ready) pthread_cond_wait(&g_queue_cond,&g_queue_lock);
+            int ok=g_worker_ok;
+            pthread_mutex_unlock(&g_queue_lock);
+            return ok;
+        }
+        if(!pthread_create(&t,NULL,render_worker,NULL)) {
+            g_worker_started=1;
+            pthread_detach(t);
+            while(!g_worker_ready) pthread_cond_wait(&g_queue_cond,&g_queue_lock);
+            g_async=g_worker_ok;
+            pthread_mutex_unlock(&g_queue_lock);
+            fprintf(stderr,"[render] GL worker %s, queue thresholds 32 MB / 2 frames\n",g_async?"enabled":"failed");
+            return g_worker_ok;
+        }
+        pthread_mutex_unlock(&g_queue_lock);
+    }
+    return gpu_init_native();
+}
+#endif
+
 #ifdef __EMSCRIPTEN__
 /* browser: completed command chunks go to the page's thread (web_gpu.c) */
 void web_queue_chunk(uint8_t *buf, size_t len, int ends_frame);
@@ -84,6 +238,24 @@ static void cmd_flush(int ends_frame) {
 #else
 /* native: run each command as soon as it is recorded */
 static void cmd_end(void) {
+#ifdef __ANDROID__
+    if (g_async) {
+        /* Only the last command is new: earlier commands are already owned. */
+        if (!g_cb_len || g_snapshot_end > g_cb_len) g_snapshot_end=0;
+        const CmdHdr *last=NULL;
+        for(size_t off=g_snapshot_end;off<g_cb_len;) {
+            CmdHdr *h=(CmdHdr *)(g_cb+off);
+            last=h;
+            if(h->type==CMD_DRAW_VS) snapshot_draw((CmdDrawVs *)h);
+            off+=h->size;
+        }
+        g_snapshot_end=g_cb_len;
+        if(last && last->type!=CMD_PRESENT && (g_cb_len>(1u<<20) || g_snapshot_bytes>(8u<<20))) {
+            queue_flush(0);g_snapshot_end=0;
+        }
+        return;
+    }
+#endif
     size_t off = 0;
     while (off < g_cb_len) {
         const CmdHdr *h = (const CmdHdr *)(g_cb + off);
@@ -92,7 +264,15 @@ static void cmd_end(void) {
     }
     g_cb_len = 0;
 }
-static void cmd_flush(int ends_frame) { (void)ends_frame; }
+static void cmd_flush(int ends_frame) {
+#ifdef __ANDROID__
+    if(g_async) queue_flush(ends_frame);
+    /* With the GL worker the game thread no longer parks inside present: park it here instead. */
+    if(ends_frame) android_guest_wait_active();
+#else
+    (void)ends_frame;
+#endif
+}
 #endif
 
 /* ------------------------------------------------------------------ debugging aids
@@ -100,6 +280,7 @@ static void cmd_flush(int ends_frame) { (void)ends_frame; }
  * every draw of a frame and saves the back buffer after each one (native only). */
 
 static int g_snap_detail;
+int g_gpu_vs;   /* set by an executor that runs vertex shaders itself (render_gles.c) */
 static uint32_t g_f_drawn;
 static uint32_t g_trace_vs;
 
@@ -365,10 +546,34 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
     if (!stride && !sh) stride = L.stride;
     uint32_t base = indices && !vertices_up ? st->base_vertex : 0;
 
-    /* expand to a list topology */
+    /* Native retained buffers use original indices/topology. Attribute offsets
+       implement BaseVertex even on ES 3.0. UP and capture keep the reference path. */
+    Buffer *native_ib = NULL;
+    uint32_t native_count = geometry_count(prim, prim_count);
+#ifdef __ANDROID__
+    if (sh && g_gpu_vs && !g_snap_detail && !vertices_up && indices &&
+        native_count && vs_gpu_capable(sh) && gles_retained_geometry()) {
+        Buffer *ib = com_data(st->ib);
+        if (ib && indices == HP(ib->mem) &&
+            geometry_fits(ib->size, start_index, native_count, index32 ? 4 : 2)) {
+            int valid = num_vertices && (uint64_t)base + start_vertex + num_vertices <= UINT32_MAX;
+            for (int i = 0; i < 16 && valid; i++) {
+                int stream, type, offset;
+                if (!vs_input(sh, i, &stream, &type, &offset)) continue;
+                Buffer *sb = com_data(st->stream_vb[stream]);
+                if (sb && st->stream_stride[stream] &&
+                    !geometry_fits(sb->size, base + start_vertex, num_vertices, st->stream_stride[stream])) valid = 0;
+            }
+            if (valid) native_ib = ib;
+        }
+    }
+#endif
+    /* expand to a list topology for the reference path */
     uint32_t topo, n = 0;
     uint32_t cap = prim_count * 3 + 4;
-    uint32_t *idx = malloc(4 * cap);
+    uint32_t *idx = native_ib ? NULL : malloc(4 * cap);
+    if (native_ib) { n = native_count; topo = TOPO_TRIANGLES; }
+    else {
 #define IDX(i) (indices ? (index32 ? ((const uint32_t *)indices)[start_index + (i)] : ((const uint16_t *)indices)[start_index + (i)]) + base : start_vertex + (i))
     switch (prim) {
     case 1: topo = TOPO_POINTS; for (uint32_t i = 0; i < prim_count; i++) idx[n++] = IDX(i); break;
@@ -388,6 +593,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
     default: free(idx); return;
     }
 #undef IDX
+    }
 
     /* textures first: an upload is its own command and must precede the draw */
     for (int s = 0; s < 4; s++) {
@@ -395,7 +601,41 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         if (t && t->type == RT_TEXTURE && !(t->usage & 1)) sync_texture(d, t);
     }
 
-    CmdDraw *c = cmd_alloc(CMD_DRAW, sizeof *c + (size_t)n * sizeof(CVert));
+    CmdDraw *c;
+    if (sh && g_gpu_vs && !g_snap_detail && vs_gpu_capable(sh)) {
+        /* the executor runs the vertex shader: hand it the raw vertex range and the indices */
+        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        if (native_ib) { lo = base + start_vertex; hi = lo + num_vertices - 1; }
+        else for (uint32_t i = 0; i < n; i++) { if (idx[i] < lo) lo = idx[i]; if (idx[i] > hi) hi = idx[i]; }
+        if (!n) lo = 0;
+        CmdDrawVs *cx = cmd_alloc(CMD_DRAW_VS, sizeof *cx + (native_ib ? 0 : (size_t)n * 4));
+        c = &cx->d;
+        c->nverts = 0;
+        c->capture_index = -1;
+        cx->vs = st->vs; cx->lo = lo; cx->hi = hi; cx->nidx = n;
+        if (vertices_up) { cx->stream_ptr[0] = (uint64_t)(uintptr_t)vertices_up; cx->stream_stride[0] = up_stride; }
+        else
+            for (int s = 0; s < 16; s++) {
+                Buffer *sb = com_data(st->stream_vb[s]);
+                if (sb) { cx->stream_ptr[s] = (uint64_t)(uintptr_t)HP(sb->mem); cx->stream_stride[s] = st->stream_stride[s]; }
+            }
+        if (native_ib) {
+            cx->native_prim = prim; cx->base_vertex = base; cx->start_index = start_index;
+            cx->index32 = index32; cx->index_id = native_ib->gpu_id;
+            cx->index_version = native_ib->version; cx->index_size = native_ib->size;
+            cx->index_ptr = (uint64_t)(uintptr_t)indices;
+            for (int s = 0; s < 16; s++) {
+                Buffer *sb = com_data(st->stream_vb[s]);
+                if (sb) { cx->stream_id[s] = sb->gpu_id; cx->stream_version[s] = sb->version; cx->stream_size[s] = sb->size; }
+            }
+        }
+        float cbuf[96][4];
+        memcpy(cx->consts, vs_constants(sh, (const float (*)[4])st->vs_const, cbuf), sizeof cx->consts);
+        uint32_t *ix = (uint32_t *)(cx + 1);
+        if (!native_ib) for (uint32_t i = 0; i < n; i++) ix[i] = idx[i] - lo;
+        goto state;
+    }
+    c = cmd_alloc(CMD_DRAW, sizeof *c + (size_t)n * sizeof(CVert));
     CVert *cv = (CVert *)(c + 1);
     c->nverts = n;
     c->capture_index = g_snap_detail ? (int32_t)(g_f_drawn - 1) : -1;
@@ -418,21 +658,33 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         uint32_t range = n ? hi - lo + 1 : 0;
         int use_range = range <= 2 * n + 64;
         CVert *tmp = use_range ? malloc(sizeof(CVert) * (range ? range : 1)) : NULL;
-        for (uint32_t i = 0; i < (use_range ? range : n); i++) {
-            VsOut o;
-            extern int vs_trace;
-            vs_trace = g_snap_detail && i == 0 && st->vs == g_trace_vs;
-            vs_run(sh, (const float (*)[4])st->vs_const, &vss, use_range ? lo + i : idx[i], &o);
+        float cbuf[96][4];
+        const float (*vc)[4] = vs_constants(sh, (const float (*)[4])st->vs_const, cbuf);
+        uint32_t nrun = use_range ? range : n;
+        uint32_t *run_idx = use_range ? malloc(sizeof(uint32_t) * (nrun ? nrun : 1)) : idx;
+        if (use_range) for (uint32_t i = 0; i < nrun; i++) run_idx[i] = lo + i;
+        VsOut *outs = malloc(sizeof(VsOut) * (nrun ? nrun : 1));
+        extern int vs_trace;
+        if (g_snap_detail && st->vs == g_trace_vs && nrun) {   /* trace the first vertex the slow way */
+            vs_trace = 1;
+            vs_run(sh, vc, &vss, run_idx[0], &outs[0]);
             vs_trace = 0;
-            CVert *v = use_range ? &tmp[i] : &cv[i];
-            v->x = o.pos[0]; v->y = o.pos[1]; v->z = o.pos[2]; v->w = o.pos[3];
-            v->diffuse = pack_color(o.d0); v->specular = pack_color(o.d1);
-            memcpy(v->tc, o.tex, sizeof v->tc);
         }
+        vs_run_batch(sh, vc, &vss, run_idx, nrun, outs);
+        for (uint32_t i = 0; i < nrun; i++) {
+            const VsOut *o = &outs[i];
+            CVert *v = use_range ? &tmp[i] : &cv[i];
+            v->x = o->pos[0]; v->y = o->pos[1]; v->z = o->pos[2]; v->w = o->pos[3];
+            v->diffuse = pack_color(o->d0); v->specular = pack_color(o->d1);
+            memcpy(v->tc, o->tex, sizeof v->tc);
+        }
+        free(outs);
+        if (use_range) free(run_idx);
         if (use_range) { for (uint32_t i = 0; i < n; i++) cv[i] = tmp[idx[i] - lo]; free(tmp); }
     } else {
         for (uint32_t i = 0; i < n; i++) convert_vertex(vb + (size_t)idx[i] * stride, &L, &cv[i]);
     }
+state:
     free(idx);
 
     for (int s = 0; s < 4; s++) {
@@ -506,6 +758,8 @@ static int rec_init(Device *d) {
 #ifdef __EMSCRIPTEN__
     while (!web_gpu_ready()) usleep(1000);   /* the page creates the WebGPU device before starting the game */
     return 1;
+#elif defined(__ANDROID__)
+    return render_init_android();
 #else
     return gpu_init_native();
 #endif

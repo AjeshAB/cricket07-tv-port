@@ -6,6 +6,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <time.h>
 
 #ifdef __APPLE__
 #include <AudioToolbox/AudioToolbox.h>
@@ -13,6 +14,7 @@
 
 #ifdef __ANDROID__
 #include <SDL2/SDL.h>
+#include "android_pause.h"
 #endif
 
 #define W(name) static void name(CPU *c)
@@ -132,9 +134,63 @@ static int start_coreaudio(void) {
 #ifdef __ANDROID__
 /* Android: SDL2 owns the output device (AAudio or OpenSL ES underneath). allowed_changes = 0, so SDL
    converts for us and the callback always sees packed stereo float32 at MIX_RATE. */
+static int64_t g_last_cb_us;   /* when SDL last asked for audio */
+static SDL_AudioDeviceID g_audio_dev;
+
+static int64_t mono_us(void) {
+    /* Use active guest time: a suspended watchdog must not catch up background
+       seconds when Android resumes the process before its next poll. */
+    return (int64_t)(android_guest_seconds()*1000000.0);
+}
+
 static void sdl_audio_callback(void *ud, Uint8 *stream, int len) {
     (void)ud;
+    __atomic_store_n(&g_last_cb_us,mono_us(),__ATOMIC_RELAXED);
+    if(android_guest_paused()) { memset(stream,0,(size_t)len);return; }
     mix_frames((float *)stream, len / 8);   /* 8 bytes per stereo float frame */
+}
+
+static int open_sdl_device(void);
+
+/* The game's sound buffers only advance when the device pulls audio. Android stops pulling while the
+   app is in the background, and an output stream can die (HDMI/route changes). The game then sees its
+   play cursor frozen, "restores" DirectSound in a loop and leaks guest memory until the heap runs out.
+   So: when the callback has been quiet for a while, advance the buffers silently in real time, and
+   after a longer silence reopen the device. */
+static void *audio_watchdog(void *arg) {
+    (void)arg;
+    static float scratch[2 * 4096];
+    int64_t last = mono_us(), stalled_since = 0;
+    for (;;) {
+        usleep(20000);
+        int64_t now = mono_us(), quiet = now - __atomic_load_n(&g_last_cb_us,__ATOMIC_RELAXED);
+        int64_t frames = (now - last) * MIX_RATE / 1000000;
+        last = now;
+        if(android_guest_paused()) {
+            /* Freeze cursors with the guest timers; don't accumulate catch-up work. */
+            __atomic_store_n(&g_last_cb_us,now,__ATOMIC_RELAXED);
+            stalled_since=0;continue;
+        }
+        if (quiet < 120000) { stalled_since = 0; continue; }
+        if (!stalled_since) {
+            stalled_since = now;
+            fprintf(stderr, "[dsound] audio output stalled; keeping the sound clock running silently\n");
+        }
+        while (frames > 0) {
+            int n = frames > 4096 ? 4096 : (int)frames;
+            mix_frames(scratch, n);
+            frames -= n;
+        }
+        if (now - stalled_since > 3000000 && SDL_GetAudioDeviceStatus(g_audio_dev) != SDL_AUDIO_PAUSED) {
+            /* playing but silent for 3 s: the stream is dead; reopen it (paused means backgrounded: wait) */
+            fprintf(stderr, "[dsound] reopening the audio device\n");
+            SDL_CloseAudioDevice(g_audio_dev);
+            g_audio_dev = 0;
+            open_sdl_device();
+            stalled_since = now;
+        }
+    }
+    return NULL;
 }
 
 static int start_sdl_audio(void) {
@@ -142,6 +198,15 @@ static int start_sdl_audio(void) {
         fprintf(stderr, "[dsound] SDL_InitSubSystem(AUDIO) failed: %s\n", SDL_GetError());
         return 0;
     }
+    if (!open_sdl_device()) return 0;
+    __atomic_store_n(&g_last_cb_us,mono_us(),__ATOMIC_RELAXED);
+    pthread_t t;
+    pthread_create(&t, NULL, audio_watchdog, NULL);
+    pthread_detach(t);
+    return 1;
+}
+
+static int open_sdl_device(void) {
     SDL_AudioSpec want, got;
     memset(&want, 0, sizeof want);
     want.freq = MIX_RATE;
@@ -154,6 +219,7 @@ static int start_sdl_audio(void) {
         fprintf(stderr, "[dsound] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
         return 0;
     }
+    g_audio_dev = dev;
     SDL_PauseAudioDevice(dev, 0);
     return 1;
 }
@@ -196,15 +262,26 @@ static void *silent_mixer(void *arg) {
             sched_wait(NULL, NULL, next, NULL);
         }
     }
+#ifdef __ANDROID__
+    double next = android_guest_seconds();
+#else
     double next = host_seconds();
+#endif
     for (unsigned n = 0;; n++) {
+#ifdef __ANDROID__
+        android_guest_wait_active();
+#endif
         mix_frames(tmp, 441);                 /* 10 ms */
 #ifdef __EMSCRIPTEN__
         if (!getenv("RC_NO_AUDIO")) ring_write(tmp, 441);
 #endif
         if (n % 500 == 0) LOG("[dsound] mixer alive (%u)\n", n);
         next += 441.0 / MIX_RATE;
+#ifdef __ANDROID__
+        double now = android_guest_seconds();
+#else
         double now = host_seconds();
+#endif
         if (next < now - 0.2) next = now;     /* fell far behind: don't try to catch up */
         if (next > now) usleep((useconds_t)((next - now) * 1e6));
     }
@@ -249,6 +326,13 @@ W(b_GetCaps) {
     RET(2, S_OK);
 }
 W(b_GetCurrentPosition) {
+#ifdef __ANDROID__
+    /* In the background the cursors are frozen with the guest clock. A game thread that keeps polling
+       would see "buffer index not advancing" and restore DirectSound in a tight loop, leaking the
+       heap (one 176 KB buffer per restore). Park it here until Android brings the app back; the
+       resume notification arrives on the Java thread, so this can't deadlock. */
+    android_guest_wait_active();
+#endif
     SBuf *b = buf(c);
     pthread_mutex_lock(&g_snd_lock);
     uint32_t play = b->primary ? 0 : (uint32_t)b->pos * frame_bytes(b);

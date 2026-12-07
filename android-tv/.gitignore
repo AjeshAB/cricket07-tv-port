@@ -1,0 +1,9 @@
+.gradle/
+build/
+app/build/
+local.properties
+app/src/main/jniLibs/
+app/src/main/java/org/libsdl/
+*.apk
+*.keystore
+*.jks

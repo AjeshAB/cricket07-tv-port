@@ -181,6 +181,17 @@ static int format_rank(WGPUTextureFormat f) {
 static WGPUTextureUsage g_surf_usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst;
 static WGPUCompositeAlphaMode g_surf_alpha = WGPUCompositeAlphaMode_Opaque;
 static int g_surf_w, g_surf_h;   /* back buffer: the largest 4:3 area that fits the window */
+/* Where the back buffer lands in the window. Equal to g_surf_w/h unless the render height is
+   capped (RC_RENDER_HEIGHT, the TV app's "Render resolution"): then the game renders smaller and
+   exec_present scales it up with a filtered blit. A smaller SurfaceView buffer would be cheaper
+   still, but the Mali Vulkan driver on Amlogic TV boxes does not scale it to the screen -- it shows
+   a 1280x720 buffer in the top-left corner of a 1080p TV -- so the window stays full size. */
+static int g_dst_w, g_dst_h;
+static int g_present_draw;       /* present with a draw pass (blit_to_window), not a texture copy */
+static int g_render_cap = -1;    /* max back-buffer height; 0 = none */
+static WGPURenderPipeline g_blit_pipe;
+static WGPUBindGroup g_blit_bg;
+static WGPUSampler g_blit_sampler;
 /* 1 = stretch that 4:3 picture across the whole window instead of letterboxing it. The game
    is 4:3 and does not know about this, so the shapes come out wide -- which is the trade the
    player is making when they switch it on. Written from the Android settings dialog (see
@@ -239,10 +250,12 @@ static void obj_del(uint32_t id) {
 
 /* ------------------------------------------------------------------ init */
 
+static int g_adapter_done;   /* the request finished, successfully or not */
 static void on_adapter(WGPURequestAdapterStatus st, WGPUAdapter a, WGPUStringView msg, void *u1, void *u2) {
     (void)u2;
     if (st != WGPURequestAdapterStatus_Success) fprintf(stderr, "[wgpu] adapter: %.*s\n", (int)msg.length, msg.data);
-    *(WGPUAdapter *)u1 = a;
+    *(WGPUAdapter *)u1 = st == WGPURequestAdapterStatus_Success ? a : NULL;
+    g_adapter_done = 1;
 }
 static void on_device(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView msg, void *u1, void *u2) {
     (void)u2;
@@ -266,11 +279,12 @@ static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView msg, v
 }
 
 static void make_depth(void) {
+    if (g_blit_bg) { wgpuBindGroupRelease(g_blit_bg); g_blit_bg = NULL; }   /* it names the old back buffer */
     if (g_bb) { release_view(g_bb_view); wgpuTextureRelease(g_bb); }
     WGPUTextureDescriptor bd = WGPU_TEXTURE_DESCRIPTOR_INIT;
     bd.size = (WGPUExtent3D){ (uint32_t)g_surf_w, (uint32_t)g_surf_h, 1 };
     bd.format = g_surf_fmt;
-    bd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    bd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding;
     g_bb = wgpuDeviceCreateTexture(g_dev, &bd);
     g_bb_view = wgpuTextureCreateView(g_bb, NULL);
     if (g_depth) { release_view(g_depth_view); wgpuTextureRelease(g_depth); }
@@ -291,6 +305,12 @@ static void configure_surface(void) {
     if (g_fill_screen) { g_surf_w = g_win_w; g_surf_h = g_win_h; }
     else if (g_win_w * 3 > g_win_h * 4) { g_surf_h = g_win_h; g_surf_w = g_win_h * 4 / 3; }
     else { g_surf_w = g_win_w; g_surf_h = g_win_w * 3 / 4; }
+    g_dst_w = g_surf_w; g_dst_h = g_surf_h;
+    if (g_render_cap < 0) { const char *e = getenv("RC_RENDER_HEIGHT"); g_render_cap = e ? atoi(e) : 0; }
+    if (g_render_cap > 0 && g_surf_h > g_render_cap) {
+        g_surf_w = (int)((int64_t)g_surf_w * g_render_cap / g_surf_h) & ~1;
+        g_surf_h = g_render_cap;
+    }
     WGPUSurfaceConfiguration sc = WGPU_SURFACE_CONFIGURATION_INIT;
     sc.device = g_dev;
     sc.format = g_surf_fmt;
@@ -353,7 +373,18 @@ static void create_resources(void) {
        it on caps.usages -- Metal reports only 0x11 (RenderAttachment | CopySrc) here and yet accepts
        and needs CopyDst, so trusting the report drops the flag and every frame then dies in
        wgpuQueueSubmit instead. The report is advisory; this flag is not. */
-    g_surf_usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst;
+    /* Copy the back buffer into the window where the surface allows it; otherwise (wgpu's GLES
+       backend offers RenderAttachment only, and configuring with CopyDst panicked) draw it in. On
+       Android always draw: every native game presents by rendering into the swap chain, while a
+       transfer into it is a rare path, and the Mali-G31 Vulkan driver crashed in it (SIGSEGV in
+       libGLES_mali.so about half a minute into the menus). */
+#ifdef __ANDROID__
+    g_surf_usage = WGPUTextureUsage_RenderAttachment;
+    if (caps.usages & WGPUTextureUsage_CopyDst) g_surf_usage |= WGPUTextureUsage_CopyDst;
+    g_present_draw = 1;
+#else
+    g_surf_usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst;   /* see above: Metal */
+#endif
 
     g_surf_alpha = caps.alphaModeCount ? caps.alphaModes[0] : WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++)
@@ -410,24 +441,73 @@ static void create_resources(void) {
     g_bg_u = wgpuDeviceCreateBindGroup(g_dev, &bgd);
     make_solid(&g_white, 255);
     make_solid(&g_black, 0);   /* pixel shaders sampling an empty stage read (0, 0, 0, 1) */
-    fprintf(stderr, "[wgpu] renderer ready: rendering at %dx%d in a %dx%d window\n", g_surf_w, g_surf_h, g_win_w, g_win_h);
+    fprintf(stderr, "[wgpu] renderer ready: rendering at %dx%d, shown at %dx%d in a %dx%d window\n", g_surf_w, g_surf_h,
+            g_dst_w, g_dst_h, g_win_w, g_win_h);
 }
 
+
+#ifdef __ANDROID__
+/* Android has two executors: render_gles.c (OpenGL ES 3 straight through EGL, the default) and this
+   one (wgpu, normally on Vulkan). RC_RENDERER=vulkan (or wgpu) picks this one; a GLES start-up
+   failure falls back to it. */
+int gles_init(void);
+void gles_exec(const CmdHdr *h);
+void gles_set_background(int bg);
+static int g_use_gles;
+#endif
 
 #ifndef __EMSCRIPTEN__
 int gpu_init_native(void) {
     if (g_dev) return 1;
 #ifdef __ANDROID__
+    if (g_use_gles) return 1;
+    {
+        const char *r = getenv("RC_RENDERER");
+        if (!r || !strcmp(r, "gles") || !strcmp(r, "gl")) {
+            if (gles_init()) { g_use_gles = 1; return 1; }
+            fprintf(stderr, "[gles] OpenGL ES start-up failed: trying wgpu (Vulkan)\n");
+        }
+    }
     if (!g_android_window) { fprintf(stderr, "[wgpu] no window\n"); return 0; }
     wgpuSetLogCallback(on_wgpu_log, NULL);
     wgpuSetLogLevel(WGPULogLevel_Warn);
-    g_inst = wgpuCreateInstance(NULL);
-    /* Vulkan via VK_KHR_android_surface; the backend is chosen by the adapter request below. */
-    WGPUSurfaceSourceAndroidNativeWindow aw = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
-    aw.window = g_android_window;
-    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
-    sd.nextInChain = &aw.chain;
-    g_surface = wgpuInstanceCreateSurface(g_inst, &sd);
+    /* One backend per attempt, Vulkan first. Left to itself wgpu enumerates Vulkan and GLES together
+       and picks by its own ranking; on a Mali TV box that can land on GLES, whose driver crashed
+       inside libGLES_mali.so. RC_WGPU_BACKEND=gl forces GLES (for a GPU whose Vulkan driver is the
+       broken one); with Vulkan unavailable GLES is still tried. */
+    static const WGPUInstanceBackend order[2] = { WGPUInstanceBackend_Vulkan, WGPUInstanceBackend_GL };
+    static const char *order_name[2] = { "Vulkan", "GLES" };
+    const char *want = getenv("RC_WGPU_BACKEND");
+    for (int k = want && !strcmp(want, "gl") ? 1 : 0; k < 2 && !g_adapter; k++) {
+        WGPUInstanceExtras ex;
+        memset(&ex, 0, sizeof ex);
+        ex.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
+        ex.backends = order[k];
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        idesc.nextInChain = &ex.chain;
+        g_inst = wgpuCreateInstance(&idesc);
+        WGPUSurfaceSourceAndroidNativeWindow aw = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+        aw.window = g_android_window;
+        WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+        sd.nextInChain = &aw.chain;
+        g_surface = wgpuInstanceCreateSurface(g_inst, &sd);
+        WGPURequestAdapterOptions ao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+        ao.compatibleSurface = g_surface;
+        ao.powerPreference = WGPUPowerPreference_HighPerformance;
+        WGPURequestAdapterCallbackInfo aci = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+        aci.mode = WGPUCallbackMode_AllowProcessEvents;
+        aci.callback = on_adapter;
+        aci.userdata1 = &g_adapter;
+        g_adapter_done = 0;
+        wgpuInstanceRequestAdapter(g_inst, &ao, aci);
+        while (!g_adapter_done) wgpuInstanceProcessEvents(g_inst);
+        if (!g_adapter) {
+            fprintf(stderr, "[wgpu] no %s adapter for this window\n", order_name[k]);
+            wgpuSurfaceRelease(g_surface); g_surface = NULL;
+            wgpuInstanceRelease(g_inst); g_inst = NULL;
+        }
+    }
+    if (!g_adapter) { fprintf(stderr, "[wgpu] no usable GPU adapter\n"); return 0; }
     rc_rung("wgpu-surface");
 #else
     if (!g_metal_layer) { fprintf(stderr, "[wgpu] no window\n"); return 0; }
@@ -441,6 +521,7 @@ int gpu_init_native(void) {
     g_surface = wgpuInstanceCreateSurface(g_inst, &sd);
 #endif
 
+#ifndef __ANDROID__   /* Android requested its adapter above, one backend at a time */
     WGPURequestAdapterOptions ao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
     ao.compatibleSurface = g_surface;
     ao.powerPreference = WGPUPowerPreference_HighPerformance;
@@ -449,7 +530,18 @@ int gpu_init_native(void) {
     aci.callback = on_adapter;
     aci.userdata1 = &g_adapter;
     wgpuInstanceRequestAdapter(g_inst, &ao, aci);
-    while (!g_adapter) wgpuInstanceProcessEvents(g_inst);
+    while (!g_adapter_done) wgpuInstanceProcessEvents(g_inst);
+    if (!g_adapter) { fprintf(stderr, "[wgpu] no usable GPU adapter\n"); return 0; }
+#endif
+    {   /* which GPU and API this is running on: the first thing to know about any rendering report */
+        WGPUAdapterInfo ai = WGPU_ADAPTER_INFO_INIT;
+        wgpuAdapterGetInfo(g_adapter, &ai);
+        static const char *bn[] = { "undefined", "null", "WebGPU", "D3D11", "D3D12", "Metal", "Vulkan", "OpenGL", "OpenGLES" };
+        unsigned bt = (unsigned)ai.backendType;
+        fprintf(stderr, "[wgpu] adapter: %.*s (%.*s), backend %s\n", (int)ai.device.length, ai.device.data,
+                (int)ai.description.length, ai.description.data, bt < 9 ? bn[bt] : "?");
+        wgpuAdapterInfoFreeMembers(ai);
+    }
     rc_rung("wgpu-adapter");
 
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
@@ -469,6 +561,71 @@ int gpu_init_native(void) {
     create_resources();
     rc_rung("resources");
     return 1;
+}
+#endif
+
+/* ------------------------------------------------------------------ Android: background / foreground
+
+   On a TV, Home (or the Guide button, or an input switch) sends the Activity to the background and
+   Android destroys the SurfaceView's ANativeWindow under us. Presenting into it afterwards returns
+   SURFACE_LOST, and the reconfigure that follows is a wgpu validation error -- which this panic=abort
+   build turns into a dead process. The phone app got away with it because it finish()ed on pause.
+
+   window_android.c calls gpu_android_set_background() from an SDL event watch, i.e. synchronously on
+   the UI thread inside onPause, before surfaceDestroyed. The game thread presents (exec_present runs
+   on it) only under g_life_lock, so once the watch has taken that lock no present is in flight, and
+   the next one parks: the match freezes exactly where it was, which is also the pause a player
+   expects. SDL pauses the audio device by itself. On the way back the new ANativeWindow only exists
+   once surfaceCreated has run, which can come after onResume, so the parked thread polls for it and
+   builds a fresh WGPUSurface on it before carrying on. */
+#ifdef __ANDROID__
+#include <pthread.h>
+#include <time.h>
+#include <android/native_window.h>
+static pthread_mutex_t g_life_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_life_cond = PTHREAD_COND_INITIALIZER;
+static int g_life_bg;              /* 1 between onPause and onResume */
+static int g_life_unconfigured;    /* the swap chain on the old window was dropped while parked */
+void *android_current_window(void);   /* window_android.c: SDL's ANativeWindow now, NULL while there is none */
+
+void gpu_android_set_background(int bg) {
+    gles_set_background(bg);   /* whichever executor runs, both know (it may not have started yet) */
+    pthread_mutex_lock(&g_life_lock);   /* waits out a present in flight */
+    g_life_bg = bg;
+    pthread_cond_broadcast(&g_life_cond);
+    pthread_mutex_unlock(&g_life_lock);
+}
+
+/* Called with g_life_lock held, on the game thread. Returns with the lock held and a usable surface. */
+static void android_park_while_background(void) {
+    if (!g_life_bg || !g_dev) return;
+    fprintf(stderr, "[wgpu] app in background: game paused\n");
+    if (g_surface && !g_life_unconfigured) { wgpuSurfaceUnconfigure(g_surface); g_life_unconfigured = 1; }
+    for (;;) {
+        while (g_life_bg) pthread_cond_wait(&g_life_cond, &g_life_lock);
+        void *w = android_current_window();
+        if (w) {
+            g_android_window = w;
+            int ww = ANativeWindow_getWidth((ANativeWindow *)w), wh = ANativeWindow_getHeight((ANativeWindow *)w);
+            if (ww > 0 && wh > 0) { g_window_w = ww; g_window_h = wh; }
+            break;
+        }
+        /* resumed, but surfaceCreated has not run yet: look again shortly */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 50 * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&g_life_cond, &g_life_lock, &ts);
+    }
+    if (g_surface) wgpuSurfaceRelease(g_surface);
+    WGPUSurfaceSourceAndroidNativeWindow aw = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+    aw.window = g_android_window;
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    sd.nextInChain = &aw.chain;
+    g_surface = wgpuInstanceCreateSurface(g_inst, &sd);
+    g_life_unconfigured = 0;
+    configure_surface();   /* same device and format; size comes from g_window_w/h */
+    fprintf(stderr, "[wgpu] app in foreground: new surface %dx%d, game resumed\n", g_win_w, g_win_h);
 }
 #endif
 
@@ -865,7 +1022,7 @@ static uint32_t pack_pixel(uint32_t fmt, const uint8_t *bgra, uint8_t *o) {
 }
 
 /* mapped BGRA pixels -> guest memory in the surface's format (nearest scaling: the back buffer is scaled) */
-static void store_pixels(const CmdReadback *c, const uint8_t *px, uint32_t gw, uint32_t gh, uint32_t stride) {
+void rc_store_pixels(const CmdReadback *c, const uint8_t *px, uint32_t gw, uint32_t gh, uint32_t stride) {
     uint8_t tmp[4];
     if (!pack_pixel(c->fmt, (const uint8_t[4]){ 0, 0, 0, 0 }, tmp)) {
         static int warned;
@@ -1100,6 +1257,136 @@ static void pace_60hz(void) {
 }
 #endif
 
+/* Scaled present: one fullscreen triangle sampling the back buffer with a linear filter, drawn into
+   the destination rectangle of the swap-chain image (the rest cleared to black). */
+static const char *WGSL_BLIT =
+"@group(0) @binding(0) var t: texture_2d<f32>;\n"
+"@group(0) @binding(1) var s: sampler;\n"
+"struct VO { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };\n"
+"@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {\n"
+"  var o: VO;\n"
+"  let x = f32((i << 1u) & 2u); let y = f32(i & 2u);\n"
+"  o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);\n"
+"  o.uv = vec2<f32>(x, y);\n"
+"  return o;\n"
+"}\n"
+"@fragment fn fs(v: VO) -> @location(0) vec4<f32> { return vec4<f32>(textureSample(t, s, v.uv).rgb, 1.0); }\n";
+static void blit_to_window(WGPUCommandEncoder enc, WGPUTexture target) {
+    if (!g_blit_pipe) {
+        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+        src.code = sv(WGSL_BLIT);
+        WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        smd.nextInChain = &src.chain;
+        WGPUShaderModule m = wgpuDeviceCreateShaderModule(g_dev, &smd);
+        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+        ct.format = g_surf_fmt;
+        ct.writeMask = WGPUColorWriteMask_All;
+        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+        fs.module = m; fs.entryPoint = sv("fs"); fs.targetCount = 1; fs.targets = &ct;
+        WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        pd.vertex.module = m; pd.vertex.entryPoint = sv("vs");
+        pd.fragment = &fs;
+        pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        pd.multisample.count = 1; pd.multisample.mask = 0xFFFFFFFFu;
+        g_blit_pipe = wgpuDeviceCreateRenderPipeline(g_dev, &pd);   /* layout: derived from the shader */
+        wgpuShaderModuleRelease(m);
+        WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        sd.magFilter = WGPUFilterMode_Linear; sd.minFilter = WGPUFilterMode_Linear;
+        g_blit_sampler = wgpuDeviceCreateSampler(g_dev, &sd);
+    }
+    if (!g_blit_bg) {
+        WGPUBindGroupEntry be[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+        be[0].binding = 0; be[0].textureView = g_bb_view;
+        be[1].binding = 1; be[1].sampler = g_blit_sampler;
+        WGPUBindGroupLayout bgl = wgpuRenderPipelineGetBindGroupLayout(g_blit_pipe, 0);
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = bgl; bgd.entryCount = 2; bgd.entries = be;
+        g_blit_bg = wgpuDeviceCreateBindGroup(g_dev, &bgd);
+        wgpuBindGroupLayoutRelease(bgl);
+    }
+    WGPUTextureView v = wgpuTextureCreateView(target, NULL);
+    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    ca.view = v; ca.loadOp = WGPULoadOp_Clear; ca.storeOp = WGPUStoreOp_Store;
+    ca.clearValue = (WGPUColor){ 0, 0, 0, 1 };
+    WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rp.colorAttachmentCount = 1; rp.colorAttachments = &ca;
+    WGPURenderPassEncoder pe = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+    wgpuRenderPassEncoderSetPipeline(pe, g_blit_pipe);
+    wgpuRenderPassEncoderSetBindGroup(pe, 0, g_blit_bg, 0, NULL);
+    wgpuRenderPassEncoderSetViewport(pe, (float)((g_win_w - g_dst_w) / 2), (float)((g_win_h - g_dst_h) / 2),
+                                     (float)g_dst_w, (float)g_dst_h, 0.f, 1.f);
+    wgpuRenderPassEncoderDraw(pe, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(pe);
+    wgpuRenderPassEncoderRelease(pe);
+    wgpuTextureViewRelease(v);
+}
+
+#ifdef __ANDROID__
+static void exec_present_to_window(void);
+
+/* On-screen FPS meter (--fps from the TV app's settings): frames presented per second and the
+   slowest frame in that second, handed to the app once a second. The worst frame matters more than
+   the average on a TV box -- a 50 fps average with 120 ms hitches plays far worse than a steady 30. */
+int g_show_fps;
+void android_show_fps(int fps, int worst_ms, int cpu_game, int cpu_all, int gpu);   /* -> CricketActivity.onFps */
+double gles_gpu_ms_take(void);   /* render_gles.c */
+#include <sys/syscall.h>
+/* CPU seconds used so far by the whole process, and by the calling thread */
+static void cpu_times(double *proc, double *thread) {
+    extern long g_render_game_tid;
+    static long hz;
+    if (!hz) hz = sysconf(_SC_CLK_TCK);
+    char path[64], buf[512];
+    *proc = *thread = 0;
+    for (int which = 0; which < 2; which++) {
+        if (which) snprintf(path, sizeof path, "/proc/self/task/%ld/stat", g_render_game_tid ? g_render_game_tid : (long)syscall(SYS_gettid));
+        else snprintf(path, sizeof path, "/proc/self/stat");
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        const char *p = strrchr(buf, ')');   /* the name may contain spaces */
+        unsigned long ut = 0, st = 0;
+        if (p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) == 2)
+            *(which ? thread : proc) = (double)(ut + st) / (double)hz;
+    }
+}
+void gpu_fps_tick(void) {
+    if (!g_show_fps) return;
+    static struct timespec start, last;
+    static int frames;
+    static double worst;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!start.tv_sec && !start.tv_nsec) { start = last = now; return; }
+    double dt = (now.tv_sec - last.tv_sec) + (now.tv_nsec - last.tv_nsec) * 1e-9;
+    last = now;
+    if (dt > worst) worst = dt;
+    frames++;
+    double span = (now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) * 1e-9;
+    if (span >= 1.0) {
+        static double last_proc, last_thread;
+        static int ncpu;
+        if (!ncpu) ncpu = (int)sysconf(_SC_NPROCESSORS_CONF);
+        if (ncpu < 1) ncpu = 1;
+        double proc, thread;
+        cpu_times(&proc, &thread);
+        int cpu_game = last_thread ? (int)((thread - last_thread) * 100 / span + 0.5) : -1;
+        int cpu_all = last_proc ? (int)((proc - last_proc) * 100 / span / ncpu + 0.5) : -1;
+        last_proc = proc; last_thread = thread;
+        int gpu = -1;
+        if (g_use_gles) {
+            double ms = gles_gpu_ms_take();
+            if (ms >= 0) gpu = (int)(ms / (span * 1000) * 100 + 0.5);
+            if (gpu > 100) gpu = 100;
+        }
+        if (cpu_game > 100) cpu_game = 100;
+        android_show_fps((int)(frames / span + 0.5), (int)(worst * 1000 + 0.5), cpu_game, cpu_all, gpu);
+        start = now; frames = 0; worst = 0;
+    }
+}
+#endif
 static void exec_present(const CmdPresent *c) {
     begin_frame();
     use_backbuffer();
@@ -1111,12 +1398,26 @@ static void exec_present(const CmdPresent *c) {
     (void)c;
 #endif
     g_frame_open = 0;
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_life_lock);
+    android_park_while_background();
+    exec_present_to_window();
+    pthread_mutex_unlock(&g_life_lock);
+    gpu_fps_tick();
+}
+
+/* The window half of exec_present: everything that touches the surface. */
+static void exec_present_to_window(void) {
+#endif
     /* copy the back buffer to the window */
     WGPUSurfaceTexture cur = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_surface, &cur);
     if (cur.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
         cur.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_dev, NULL);
+        if (g_present_draw || g_surf_w != g_dst_w || g_surf_h != g_dst_h) {   /* draw (and scale) it in */
+            blit_to_window(enc, cur.texture);
+        } else {
         if (g_win_w != g_surf_w || g_win_h != g_surf_h) {   /* black bars around the 4:3 picture */
             WGPUTextureView v = wgpuTextureCreateView(cur.texture, NULL);
             WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -1135,6 +1436,7 @@ static void exec_present(const CmdPresent *c) {
         dst.origin = (WGPUOrigin3D){ (uint32_t)(g_win_w - g_surf_w) / 2, (uint32_t)(g_win_h - g_surf_h) / 2, 0 };
         WGPUExtent3D ex = { (uint32_t)g_surf_w, (uint32_t)g_surf_h, 1 };
         wgpuCommandEncoderCopyTextureToTexture(enc, &src, &dst, &ex);
+        }
         WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
         wgpuQueueSubmit(g_queue, 1, &cb);
         wgpuCommandBufferRelease(cb);
@@ -1163,6 +1465,9 @@ static void exec_present(const CmdPresent *c) {
 
 #ifndef __EMSCRIPTEN__
 void gpu_exec(const CmdHdr *h) {
+#ifdef __ANDROID__
+    if (g_use_gles) { gles_exec(h); return; }
+#endif
     switch (h->type) {
     case CMD_TARGET: exec_target((const CmdTarget *)h); break;
     case CMD_CLEAR: exec_clear((const CmdClear *)h); break;
@@ -1183,7 +1488,7 @@ void gpu_exec(const CmdHdr *h) {
             g_map_done = 0;
             wgpuBufferMapAsync(buf, WGPUMapMode_Read, 0, (uint64_t)stride * gh, mci);
             while (!g_map_done) wgpuInstanceProcessEvents(g_inst);
-            store_pixels(c, wgpuBufferGetConstMappedRange(buf, 0, (uint64_t)stride * gh), gw, gh, stride);
+            rc_store_pixels(c, wgpuBufferGetConstMappedRange(buf, 0, (uint64_t)stride * gh), gw, gh, stride);
             wgpuBufferUnmap(buf);
             wgpuBufferDestroy(buf);   /* free the staging memory now, not at garbage collection */
             wgpuBufferRelease(buf);
@@ -1226,7 +1531,7 @@ static void on_rb_mapped(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, vo
     (void)msg; (void)u1; (void)u2;
     uint64_t size = (uint64_t)g_rb_stride * g_rb_gh;
     if (st == WGPUMapAsyncStatus_Success)
-        store_pixels(&g_rb_cmd, wgpuBufferGetConstMappedRange(g_rb_buf, 0, size), g_rb_gw, g_rb_gh, g_rb_stride);
+        rc_store_pixels(&g_rb_cmd, wgpuBufferGetConstMappedRange(g_rb_buf, 0, size), g_rb_gw, g_rb_gh, g_rb_stride);
     wgpuBufferUnmap(g_rb_buf);
     wgpuBufferDestroy(g_rb_buf);
     wgpuBufferRelease(g_rb_buf);

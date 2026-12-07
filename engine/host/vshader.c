@@ -19,6 +19,7 @@ typedef struct {
     /* declaration: input register sources */
     struct { uint8_t used, stream, type; uint16_t offset; } in[16];
     float defs[96][4]; uint8_t has_def[96];        /* constants from the declaration and `def` */
+    int any_def;                                     /* some has_def[] is set (worked out once) */
     int fixed_function;                            /* declaration without a program */
     int ok;
 } VsProgram;
@@ -115,6 +116,7 @@ static VsProgram *program_for(Shader *sh) {
     if (!sh->code) { p->fixed_function = 1; p->ok = 1; }
     else p->ok = parse_code(p, sh->code, sh->code_len);
     if (!p->ok) fprintf(stderr, "[vs] could not decode shader (version %08x)\n", sh->code ? sh->code[0] : 0);
+    for (int i = 0; i < 96; i++) p->any_def |= p->has_def[i];
     if (getenv("RC_DUMP_VS")) {   /* raw tokens, for offline disassembly */
         fprintf(stderr, "[vsdump %p] decl", (void *)sh);
         for (uint32_t i = 0; i < sh->decl_len; i++) fprintf(stderr, " %08x", sh->decl[i]);
@@ -127,6 +129,14 @@ static VsProgram *program_for(Shader *sh) {
 }
 
 int vs_is_fixed_function(Shader *sh) { return program_for(sh)->fixed_function; }
+
+const float (*vs_constants(Shader *sh, const float consts[96][4], float buf[96][4]))[4] {
+    VsProgram *p = program_for(sh);
+    if (!p->any_def) return consts;
+    memcpy(buf, consts, 96 * 16);
+    for (int i = 0; i < 96; i++) if (p->has_def[i]) memcpy(buf[i], p->defs[i], 16);
+    return (const float (*)[4])buf;
+}
 
 /* ------------------------------------------------------------------ input fetch */
 
@@ -191,15 +201,9 @@ void vs_run(Shader *sh, const float consts[96][4], const VsStreams *st, uint32_t
     for (int t = 0; t < 8; t++) { o_t[t][0] = o_t[t][1] = o_t[t][2] = 0; o_t[t][3] = 1; }
     float dummy[4];
     int a0 = 0;
+    /* consts already has the shader's def values merged in: vs_constants(), once per draw. Doing
+       that here meant checking 96 flags and, for shaders with defs, copying 1.5 KB per vertex. */
     const float (*c)[4] = consts;
-    float cbuf[96][4];
-    int any_def = 0;
-    for (int i = 0; i < 96 && !any_def; i++) any_def = p->has_def[i];
-    if (any_def) {
-        memcpy(cbuf, consts, sizeof cbuf);
-        for (int i = 0; i < 96; i++) if (p->has_def[i]) memcpy(cbuf[i], p->defs[i], 16);
-        c = (const float (*)[4])cbuf;
-    }
 
     for (uint32_t i = 0; i < p->n; i++) {
         const Insn *in = &p->code[i];
@@ -281,4 +285,338 @@ void vs_run(Shader *sh, const float consts[96][4], const VsStreams *st, uint32_t
     memcpy(out->d0, o_d[0], 16);
     memcpy(out->d1, o_d[1], 16);
     for (int t = 0; t < 4; t++) memcpy(out->tex[t], o_t[t], 16);
+}
+
+/* ------------------------------------------------------------------ batched execution
+ *
+ * vs_run() decodes and dispatches every instruction once per vertex, and on a TV box's Cortex-A55
+ * that was a third of the game thread in a match. vs_run_batch() runs the same program over up to
+ * VS_BATCH vertices at a time in structure-of-arrays form: each instruction is decoded once and its
+ * arithmetic is a short loop over the batch, which the compiler turns into NEON. Results are the same
+ * as vs_run() for every vertex (same operations, same order, per element). */
+
+#define VS_BATCH 64
+typedef float Lane[VS_BATCH];
+typedef Lane Reg[4];   /* x, y, z, w */
+
+/* Source operand for the batch: four lane pointers (x, y, z, w after swizzle). Temporaries and inputs
+   are read in place; constants (one value for the whole batch, unless a0-relative) and negated
+   operands are materialised in `scratch`. */
+typedef const float *SrcP[4];
+static const float g_zero_lane[VS_BATCH];
+static void read_src_b(const Src *s, Reg *r, Reg *v, const float c[96][4], const int *a0, int nb, Reg scratch, SrcP o) {
+    switch (s->type) {
+    case RT_TEMP: case RT_INPUT: {
+        const Lane *base = NULL;
+        if (s->type == RT_TEMP && s->num < 12) base = r[s->num];
+        if (s->type == RT_INPUT && s->num < 16) base = v[s->num];
+        for (int k = 0; k < 4; k++) {
+            if (!base) { o[k] = g_zero_lane; continue; }
+            const float *b = base[s->swz[k]];
+            if (s->neg) { float *d = scratch[k]; for (int j = 0; j < nb; j++) d[j] = -b[j]; o[k] = d; }
+            else o[k] = b;
+        }
+        return;
+    }
+    case RT_CONST:
+        for (int k = 0; k < 4; k++) {
+            float *d = scratch[k];
+            if (!s->rel) {
+                int i = s->num;
+                float x = i >= 0 && i < 96 ? c[i][s->swz[k]] : 0.f;
+                if (s->neg) x = -x;
+                for (int j = 0; j < nb; j++) d[j] = x;
+            } else {   /* a0 differs per vertex */
+                for (int j = 0; j < nb; j++) {
+                    int i = s->num + a0[j];
+                    float x = i >= 0 && i < 96 ? c[i][s->swz[k]] : 0.f;
+                    d[j] = s->neg ? -x : x;
+                }
+            }
+            o[k] = d;
+        }
+        return;
+    default:
+        for (int k = 0; k < 4; k++) o[k] = g_zero_lane;
+        return;
+    }
+}
+
+void vs_run_batch(Shader *sh, const float consts[96][4], const VsStreams *st, const uint32_t *index, uint32_t n,
+                  VsOut *out) {
+    VsProgram *p = program_for(sh);
+    if (p->fixed_function || !p->ok) {
+        for (uint32_t i = 0; i < n; i++) vs_run(sh, consts, st, index[i], &out[i]);
+        return;
+    }
+    static __thread Reg *mem;   /* registers live on the heap: about 60 KB, too much for some stacks */
+    if (!mem) mem = malloc(sizeof(Reg) * (16 + 12 + 1 + 2 + 8 + 4 + 1));
+    Reg *v = mem, *r = v + 16, *o_pos = r + 12, *o_d = o_pos + 1, *o_t = o_d + 2, *sc = o_t + 8;   /* sc: scratch for s0-s2, row */
+    Reg *resr = sc + 4;
+    int a0[VS_BATCH];
+    const float (*c)[4] = consts;
+
+    for (uint32_t base = 0; base < n; base += VS_BATCH) {
+        int nb = (int)(n - base < VS_BATCH ? n - base : VS_BATCH);
+        /* inputs */
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *data = p->in[i].used ? st->data[p->in[i].stream] : NULL;
+            for (int j = 0; j < nb; j++) {
+                float t[4] = { 0, 0, 0, 1 };
+                if (data) fetch(data + (size_t)index[base + j] * st->stride[p->in[i].stream] + p->in[i].offset, p->in[i].type, t);
+                v[i][0][j] = t[0]; v[i][1][j] = t[1]; v[i][2][j] = t[2]; v[i][3][j] = t[3];
+            }
+        }
+        memset(r, 0, sizeof(Reg) * 12);
+        for (int j = 0; j < nb; j++) {
+            a0[j] = 0;
+            o_pos[0][0][j] = o_pos[0][1][j] = o_pos[0][2][j] = 0; o_pos[0][3][j] = 1;
+            for (int k = 0; k < 4; k++) { o_d[0][k][j] = 1; o_d[1][k][j] = 0; }
+            for (int t = 0; t < 8; t++) { o_t[t][0][j] = o_t[t][1][j] = o_t[t][2][j] = 0; o_t[t][3][j] = 1; }
+        }
+
+        for (uint32_t ii = 0; ii < p->n; ii++) {
+            const Insn *in = &p->code[ii];
+            SrcP s0 = { g_zero_lane, g_zero_lane, g_zero_lane, g_zero_lane }, s1, s2, rw;
+            memcpy(s1, s0, sizeof s1); memcpy(s2, s0, sizeof s2);
+            Lane *res = resr[0];
+            if (in->nsrc > 0) read_src_b(&in->s[0], r, v, c, a0, nb, sc[0], s0);
+            if (in->nsrc > 1) read_src_b(&in->s[1], r, v, c, a0, nb, sc[1], s1);
+            if (in->nsrc > 2) read_src_b(&in->s[2], r, v, c, a0, nb, sc[2], s2);
+#define EACH for (int k = 0; k < 4; k++) for (int j = 0; j < nb; j++)
+#define SPLAT(expr) for (int j = 0; j < nb; j++) { float y_ = (expr); res[0][j] = res[1][j] = res[2][j] = res[3][j] = y_; }
+            switch (in->op) {
+            case 1: EACH res[k][j] = s0[k][j]; break;
+            case 2: EACH res[k][j] = s0[k][j] + s1[k][j]; break;
+            case 3: EACH res[k][j] = s0[k][j] - s1[k][j]; break;
+            case 4: EACH res[k][j] = s0[k][j] * s1[k][j] + s2[k][j]; break;
+            case 5: EACH res[k][j] = s0[k][j] * s1[k][j]; break;
+            case 6: SPLAT(s0[3][j] == 1.f ? 1.f : s0[3][j] == 0.f ? INFINITY : 1.f / s0[3][j]) break;
+            case 7: SPLAT(fabsf(s0[3][j]) == 1.f ? 1.f : s0[3][j] == 0.f ? INFINITY : 1.f / sqrtf(fabsf(s0[3][j]))) break;
+            case 8: SPLAT(s0[0][j] * s1[0][j] + s0[1][j] * s1[1][j] + s0[2][j] * s1[2][j]) break;
+            case 9: SPLAT(s0[0][j] * s1[0][j] + s0[1][j] * s1[1][j] + s0[2][j] * s1[2][j] + s0[3][j] * s1[3][j]) break;
+            case 10: EACH res[k][j] = s0[k][j] < s1[k][j] ? s0[k][j] : s1[k][j]; break;
+            case 11: EACH res[k][j] = s0[k][j] >= s1[k][j] ? s0[k][j] : s1[k][j]; break;
+            case 12: EACH res[k][j] = s0[k][j] < s1[k][j] ? 1.f : 0.f; break;
+            case 13: EACH res[k][j] = s0[k][j] >= s1[k][j] ? 1.f : 0.f; break;
+            case 14: SPLAT(exp2f(s0[3][j])) break;
+            case 15: SPLAT(fabsf(s0[3][j]) == 0.f ? -INFINITY : log2f(fabsf(s0[3][j]))) break;
+            case 16:
+                for (int j = 0; j < nb; j++) {
+                    float pw = s0[3][j] < -128.f ? -128.f : s0[3][j] > 128.f ? 128.f : s0[3][j];
+                    res[0][j] = 1; res[3][j] = 1;
+                    res[1][j] = s0[0][j] > 0 ? s0[0][j] : 0;
+                    res[2][j] = s0[0][j] > 0 && s0[1][j] > 0 ? powf(s0[1][j], pw) : 0;
+                }
+                break;
+            case 17:
+                for (int j = 0; j < nb; j++) { res[0][j] = 1; res[1][j] = s0[1][j] * s1[1][j]; res[2][j] = s0[2][j]; res[3][j] = s1[3][j]; }
+                break;
+            case 18: EACH res[k][j] = s0[k][j] * (s1[k][j] - s2[k][j]) + s2[k][j]; break;
+            case 19: EACH res[k][j] = s0[k][j] - floorf(s0[k][j]); break;
+            case 20: case 21: case 22: case 23: case 24: {
+                int rows = in->op == 20 || in->op == 22 ? 4 : in->op == 24 ? 2 : 3, four = in->op <= 21;
+                Src row = in->s[1];
+                for (int k = 0; k < 4; k++) for (int j = 0; j < nb; j++) res[k][j] = 0;
+                for (int k = 0; k < rows; k++) {
+                    read_src_b(&row, r, v, c, a0, nb, sc[3], rw);
+                    for (int j = 0; j < nb; j++) {
+                        float d = s0[0][j] * rw[0][j] + s0[1][j] * rw[1][j] + s0[2][j] * rw[2][j];
+                        res[k][j] = four ? d + s0[3][j] * rw[3][j] : d;
+                    }
+                    row.num++;
+                }
+                break;
+            }
+            case 78:
+                for (int j = 0; j < nb; j++) {
+                    float w = s0[3][j], f = floorf(w);
+                    res[0][j] = exp2f(f); res[1][j] = w - f; res[2][j] = exp2f(w); res[3][j] = 1;
+                }
+                break;
+            case 79:
+                for (int j = 0; j < nb; j++) {
+                    float x = fabsf(s0[3][j]);
+                    if (x == 0.f) { res[0][j] = res[2][j] = -INFINITY; res[1][j] = 1; }
+                    else { int e; float m = frexpf(x, &e); res[0][j] = (float)(e - 1); res[1][j] = m * 2; res[2][j] = log2f(x); }
+                    res[3][j] = 1;
+                }
+                break;
+            default: EACH res[k][j] = 0; break;
+            }
+#undef EACH
+#undef SPLAT
+            Lane *dst = NULL;
+            switch (in->dtype) {
+            case RT_TEMP: dst = in->dnum < 12 ? r[in->dnum] : NULL; break;
+            case RT_ADDR:
+                if (in->dmask & 1) for (int j = 0; j < nb; j++) a0[j] = (int)floorf(res[0][j]);
+                continue;
+            case RT_RASTOUT: dst = in->dnum == 0 ? o_pos[0] : NULL; break;
+            case RT_ATTROUT: dst = in->dnum < 2 ? o_d[in->dnum] : NULL; break;
+            case RT_TEXOUT: dst = in->dnum < 8 ? o_t[in->dnum] : NULL; break;
+            default: break;
+            }
+            if (dst)   /* res never aliases a register (sources are read in place, but res is separate) */
+                for (int k = 0; k < 4; k++)
+                    if (in->dmask & (1 << k)) { float *d = dst[k]; const float *x = res[k]; for (int j = 0; j < nb; j++) d[j] = x[j]; }
+        }
+        for (int j = 0; j < nb; j++) {
+            VsOut *o = &out[base + j];
+            for (int k = 0; k < 4; k++) {
+                o->pos[k] = o_pos[0][k][j];
+                o->d0[k] = o_d[0][k][j];
+                o->d1[k] = o_d[1][k][j];
+                for (int t = 0; t < 4; t++) o->tex[t][k] = o_t[t][k][j];
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ GLSL ES translation
+ *
+ * For the OpenGL ES executor (render_gles.c): the same program as a GLSL ES 3.00 vertex shader, so a
+ * match's skinned players are transformed by the GPU instead of vs_run_batch() on one CPU core.
+ * Input v# is attribute location #; constants are `uniform vec4 c[96]` with the shader's def values
+ * already merged in (vs_constants). The caller appends the epilogue that turns oPos/oD#/oT# into
+ * what its fragment shaders expect. Semantics follow vs_run(): same initial values, a0 truncation,
+ * out-of-range constants read as zero. */
+
+#include <stdarg.h>
+typedef struct { char *s; size_t n, cap; } VBuf;
+static void vput(VBuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void vput(VBuf *b, const char *fmt, ...) {
+    va_list ap;
+    for (;;) {
+        va_start(ap, fmt);
+        int k = vsnprintf(b->s + b->n, b->cap - b->n, fmt, ap);
+        va_end(ap);
+        if (k >= 0 && b->n + (size_t)k < b->cap) { b->n += (size_t)k; return; }
+        b->cap = b->cap * 2 + (size_t)k + 512;
+        b->s = realloc(b->s, b->cap);
+    }
+}
+
+/* register `s` with its index moved by `add` (m4x4 rows) -> GLSL vec4 expression */
+static void vsrc(char *o, size_t n, const Src *s, int add) {
+    static const char sw[4] = { 'x', 'y', 'z', 'w' };
+    char base[64];
+    int num = s->num + add;
+    switch (s->type) {
+    case RT_TEMP: if (num < 12) snprintf(base, sizeof base, "r%d", num); else snprintf(base, sizeof base, "vec4(0.0)"); break;
+    case RT_INPUT: if (num < 16) snprintf(base, sizeof base, "v%d", num); else snprintf(base, sizeof base, "vec4(0.0)"); break;
+    case RT_CONST:
+        if (s->rel) snprintf(base, sizeof base, "C(%d + a0)", num);
+        else if (num >= 0 && num < 96) snprintf(base, sizeof base, "c[%d]", num);
+        else snprintf(base, sizeof base, "vec4(0.0)");
+        break;
+    default: snprintf(base, sizeof base, "vec4(0.0)"); break;
+    }
+    int ident = s->swz[0] == 0 && s->swz[1] == 1 && s->swz[2] == 2 && s->swz[3] == 3;
+    char e[96];
+    if (ident) snprintf(e, sizeof e, "%s", base);
+    else snprintf(e, sizeof e, "%s.%c%c%c%c", base, sw[s->swz[0]], sw[s->swz[1]], sw[s->swz[2]], sw[s->swz[3]]);
+    snprintf(o, n, s->neg ? "(-%s)" : "%s", e);
+}
+
+char *vs_to_glsl(Shader *sh, char *why, size_t why_n) {
+    VsProgram *p = program_for(sh);
+    if (!p->ok || p->fixed_function) { snprintf(why, why_n, p->ok ? "fixed function" : "not decoded"); return NULL; }
+    VBuf b = { 0 };
+    vput(&b, "uniform vec4 c[96];\n");
+    for (int i = 0; i < 16; i++) {
+        if (p->in[i].used) vput(&b, "layout(location = %d) in vec4 a_v%d;\n", i, i);
+    }
+    vput(&b, "out vec4 v_diffuse; out vec4 v_specular; out vec4 v_tc0; out vec4 v_tc1; out vec4 v_tc2; out vec4 v_tc3;\n"
+             "vec4 C(int i) { return i >= 0 && i < 96 ? c[i] : vec4(0.0); }\n"
+             "const float INF = uintBitsToFloat(0x7F800000u);\n"
+             "void main() {\n");
+    for (int i = 0; i < 16; i++) {
+        if (!p->in[i].used) { vput(&b, "  vec4 v%d = vec4(0.0, 0.0, 0.0, 1.0);\n", i); continue; }
+        if (p->in[i].type == 4) vput(&b, "  vec4 v%d = a_v%d.zyxw;\n", i, i);   /* D3DCOLOR is stored b, g, r, a */
+        else vput(&b, "  vec4 v%d = a_v%d;\n", i, i);
+    }
+    vput(&b, "  vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0), r4 = vec4(0.0), r5 = vec4(0.0);\n"
+             "  vec4 r6 = vec4(0.0), r7 = vec4(0.0), r8 = vec4(0.0), r9 = vec4(0.0), r10 = vec4(0.0), r11 = vec4(0.0);\n"
+             "  int a0 = 0;\n"
+             "  vec4 oPos = vec4(0.0, 0.0, 0.0, 1.0), oD0 = vec4(1.0), oD1 = vec4(0.0);\n"
+             "  vec4 oT0 = vec4(0.0, 0.0, 0.0, 1.0), oT1 = oT0, oT2 = oT0, oT3 = oT0, oT4 = oT0, oT5 = oT0, oT6 = oT0, oT7 = oT0;\n"
+             "  vec4 dummy = vec4(0.0);\n"
+             "  vec4 t; float x;\n");
+    for (uint32_t ii = 0; ii < p->n; ii++) {
+        const Insn *in = &p->code[ii];
+        char s0[128] = "vec4(0.0)", s1[128] = "vec4(0.0)", s2[128] = "vec4(0.0)";
+        if (in->nsrc > 0) vsrc(s0, sizeof s0, &in->s[0], 0);
+        if (in->nsrc > 1) vsrc(s1, sizeof s1, &in->s[1], 0);
+        if (in->nsrc > 2) vsrc(s2, sizeof s2, &in->s[2], 0);
+        switch (in->op) {
+        case 1: vput(&b, "  t = %s;\n", s0); break;
+        case 2: vput(&b, "  t = %s + %s;\n", s0, s1); break;
+        case 3: vput(&b, "  t = %s - %s;\n", s0, s1); break;
+        case 4: vput(&b, "  t = %s * %s + %s;\n", s0, s1, s2); break;
+        case 5: vput(&b, "  t = %s * %s;\n", s0, s1); break;
+        case 6: vput(&b, "  x = (%s).w; t = vec4(x == 1.0 ? 1.0 : x == 0.0 ? INF : 1.0 / x);\n", s0); break;
+        case 7: vput(&b, "  x = abs((%s).w); t = vec4(x == 1.0 ? 1.0 : x == 0.0 ? INF : inversesqrt(x));\n", s0); break;
+        case 8: vput(&b, "  t = vec4(dot((%s).xyz, (%s).xyz));\n", s0, s1); break;
+        case 9: vput(&b, "  t = vec4(dot(%s, %s));\n", s0, s1); break;
+        case 10: vput(&b, "  { vec4 a_ = %s, b_ = %s; t = mix(b_, a_, lessThan(a_, b_)); }\n", s0, s1); break;
+        case 11: vput(&b, "  { vec4 a_ = %s, b_ = %s; t = mix(b_, a_, greaterThanEqual(a_, b_)); }\n", s0, s1); break;
+        case 12: vput(&b, "  t = vec4(lessThan(%s, %s));\n", s0, s1); break;
+        case 13: vput(&b, "  t = vec4(greaterThanEqual(%s, %s));\n", s0, s1); break;
+        case 14: vput(&b, "  t = vec4(exp2((%s).w));\n", s0); break;
+        case 15: vput(&b, "  x = abs((%s).w); t = vec4(x == 0.0 ? -INF : log2(x));\n", s0); break;
+        case 16:
+            vput(&b, "  { vec4 a_ = %s; float pw = clamp(a_.w, -128.0, 128.0);\n"
+                     "    t = vec4(1.0, max(a_.x, 0.0), a_.x > 0.0 && a_.y > 0.0 ? pow(a_.y, pw) : 0.0, 1.0); }\n", s0);
+            break;
+        case 17: vput(&b, "  { vec4 a_ = %s, b_ = %s; t = vec4(1.0, a_.y * b_.y, a_.z, b_.w); }\n", s0, s1); break;
+        case 18: vput(&b, "  { vec4 a_ = %s, b_ = %s, c_ = %s; t = a_ * (b_ - c_) + c_; }\n", s0, s1, s2); break;
+        case 19: vput(&b, "  t = fract(%s);\n", s0); break;
+        case 20: case 21: case 22: case 23: case 24: {
+            int rows = in->op == 20 || in->op == 22 ? 4 : in->op == 24 ? 2 : 3, four = in->op <= 21;
+            vput(&b, "  { vec4 a_ = %s; t = vec4(0.0);\n", s0);
+            for (int k = 0; k < rows; k++) {
+                char rw[128];
+                vsrc(rw, sizeof rw, &in->s[1], k);
+                vput(&b, four ? "    t.%c = dot(a_, %s);\n" : "    t.%c = dot(a_.xyz, (%s).xyz);\n", "xyzw"[k], rw);
+            }
+            vput(&b, "  }\n");
+            break;
+        }
+        case 78: vput(&b, "  { float w = (%s).w, f = floor(w); t = vec4(exp2(f), w - f, exp2(w), 1.0); }\n", s0); break;
+        case 79:
+            vput(&b, "  x = abs((%s).w);\n"
+                     "  if (x == 0.0) t = vec4(-INF, 1.0, -INF, 1.0);\n"
+                     "  else { float e = floor(log2(x)); t = vec4(e, x / exp2(e), log2(x), 1.0); }\n", s0);
+            break;
+        default: vput(&b, "  t = vec4(0.0);\n"); break;
+        }
+        char dn[16] = "dummy";
+        switch (in->dtype) {
+        case RT_TEMP: if (in->dnum < 12) snprintf(dn, sizeof dn, "r%u", in->dnum); break;
+        case RT_ADDR: if (in->dmask & 1) vput(&b, "  a0 = int(floor(t.x));\n"); continue;
+        case RT_RASTOUT: if (in->dnum == 0) snprintf(dn, sizeof dn, "oPos"); break;
+        case RT_ATTROUT: if (in->dnum < 2) snprintf(dn, sizeof dn, "oD%u", in->dnum); break;
+        case RT_TEXOUT: if (in->dnum < 8) snprintf(dn, sizeof dn, "oT%u", in->dnum); break;
+        default: break;
+        }
+        char mask[5]; int m = 0;
+        for (int k = 0; k < 4; k++) if (in->dmask & (1 << k)) mask[m++] = "xyzw"[k];
+        mask[m] = 0;
+        if (m == 4) vput(&b, "  %s = t;\n", dn);
+        else if (m) vput(&b, "  %s.%s = t.%s;\n", dn, mask, mask);
+    }
+    return b.s;   /* the caller closes main() after its epilogue */
+}
+
+int vs_input(Shader *sh, int reg, int *stream, int *type, int *offset) {
+    VsProgram *p = program_for(sh);
+    if (reg < 0 || reg >= 16 || !p->in[reg].used) return 0;
+    *stream = p->in[reg].stream; *type = p->in[reg].type; *offset = p->in[reg].offset;
+    return 1;
+}
+
+int vs_gpu_capable(Shader *sh) {
+    VsProgram *p = program_for(sh);
+    return p->ok && !p->fixed_function;
 }

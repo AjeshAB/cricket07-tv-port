@@ -29,7 +29,7 @@ typedef struct {
 typedef struct PKey { uint32_t blend, src, dst, op, zen, zwrite, zfunc, cull, cmask, topo, ps; } PKey;
 
 enum { CMD_TARGET = 1, CMD_CLEAR, CMD_DRAW, CMD_UPLOAD_TEX, CMD_DESTROY_TEX, CMD_UPLOAD_SURF, CMD_DESTROY_SURF,
-       CMD_READBACK, CMD_PRESENT };
+       CMD_READBACK, CMD_PRESENT, CMD_DRAW_VS };
 
 typedef struct { uint32_t type, size; } CmdHdr;   /* size includes the header; 8-byte aligned */
 
@@ -55,6 +55,27 @@ typedef struct {
     uint32_t nverts;
     /* CVert verts[nverts] follow */
 } CmdDraw;
+
+/* A draw whose vertex shader runs on the GPU (executors that set g_gpu_vs: render_gles.c). Everything
+   in `d` means what it means for CMD_DRAW, except that d.nverts is 0 and no CVerts follow. Instead the
+   raw vertices lo..hi of each stream are read from host memory at stream_ptr[s] + i * stride[s] (only
+   valid while the command executes; Android workers replace these with chunk-owned snapshots), and nidx
+   indices relative to lo follow the struct. */
+typedef struct {
+    CmdDraw d;
+    uint32_t vs;              /* Shader handle (vshader.c reads its program and declaration) */
+    uint32_t lo, hi, nidx;
+    uint64_t stream_ptr[16];
+    uint32_t stream_stride[16];
+    /* Retained geometry: inline pointers or worker-owned immutable snapshots. */
+    uint32_t stream_id[16], stream_version[16], stream_size[16];
+    uint32_t native_prim, base_vertex, start_index, index32;
+    uint32_t index_id, index_version, index_size;
+    uint64_t index_ptr;
+    float consts[96][4];      /* with the shader's def values merged in */
+    /* uint32_t idx[nidx] follow */
+} CmdDrawVs;
+extern int g_gpu_vs;          /* the executor takes CMD_DRAW_VS */
 
 /* RGBA8 levels follow: for each level, w*h*4 bytes */
 /* fmt: TEXFMT_RGBA8, or a BC format whose blocks follow as stored (DXT textures, when the GPU samples BC) */

@@ -10,3 +10,7 @@ __pycache__/
 !.env.example
 bio-dist/
 mods/world-2026/world-pack.bin
+
+# local working files (backups, screenshots, logs)
+work/
+docs/superpowers/
