@@ -1,0 +1,144 @@
+# Builds the signed Android TV APK and attaches it to a DRAFT GitHub release.
+#
+# Runs on a pushed tag v* (e.g. v1.1.0) or by hand (Actions > Release APK > Run workflow).
+# The translated game code (engine/out_all) is made from your own Cricket07.exe and is never in this
+# repository: the job downloads it from a private location you control. See README "Release builds".
+#
+# Secrets:
+#   OUT_ALL_URL      direct download of out_all.zip (a zip whose top folder is out_all/)
+#   OUT_ALL_SHA256   sha256 of that zip; the build stops if it does not match
+#   OUT_ALL_TOKEN    optional bearer token for the URL (e.g. a fine-grained PAT for a private repo's
+#                    release asset; use the API asset URL api.github.com/repos/<o>/<r>/releases/assets/<id>)
+#   RELEASE_KEYSTORE_BASE64, RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD
+#                    the signing key. Use the same key as the APK already on your TV, or Android refuses
+#                    the update and uninstalling first deletes the imported game files.
+name: Release APK
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 1.1.0 (the release is tagged v<version>)'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      NDK_VERSION: 28.2.13676358
+      SDL_VERSION: 2.32.10
+      WGPU_VERSION: v27.0.4.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          V="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
+          case "$V" in ''|*[!0-9A-Za-z.+-]*) echo "::error::bad version '$V'"; exit 1 ;; esac
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+          # local builds are versionCode 1; CI codes only go up, so each release installs over the last
+          echo "code=$((GITHUB_RUN_NUMBER + 1))" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            android-tv/**/*.gradle
+            android-tv/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-36" > /dev/null
+          echo "NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Cache SDL2 and wgpu-native builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            engine/third_party/sdl2-android
+            engine/third_party/sdl2-android-armeabi-v7a
+            engine/third_party/wgpu-android
+            engine/third_party/wgpu-android-armeabi-v7a
+          key: deps-${{ env.NDK_VERSION }}-${{ env.SDL_VERSION }}-${{ env.WGPU_VERSION }}-${{ hashFiles('android-tv/scripts/setup_deps.sh') }}
+
+      - name: Dependencies (SDL2, wgpu-native, patched SDL Java glue)
+        run: sh android-tv/scripts/setup_deps.sh
+
+      - name: Fetch translated game code (private)
+        env:
+          OUT_ALL_URL: ${{ secrets.OUT_ALL_URL }}
+          OUT_ALL_SHA256: ${{ secrets.OUT_ALL_SHA256 }}
+          OUT_ALL_TOKEN: ${{ secrets.OUT_ALL_TOKEN }}
+        run: |
+          [ -n "$OUT_ALL_URL" ] && [ -n "$OUT_ALL_SHA256" ] || {
+            echo "::error::set the OUT_ALL_URL and OUT_ALL_SHA256 secrets (README: Release builds)"; exit 1; }
+          Z="$RUNNER_TEMP/out_all.zip"
+          if [ -n "$OUT_ALL_TOKEN" ]; then
+            curl -fsSL --retry 3 -H "Authorization: Bearer $OUT_ALL_TOKEN" -H "Accept: application/octet-stream" -o "$Z" "$OUT_ALL_URL"
+          else
+            curl -fsSL --retry 3 -o "$Z" "$OUT_ALL_URL"
+          fi
+          echo "$OUT_ALL_SHA256  $Z" | sha256sum -c --quiet - || { echo "::error::out_all.zip checksum mismatch"; exit 1; }
+          rm -rf engine/out_all
+          unzip -q "$Z" -d engine/
+          rm -f "$Z"
+          ls engine/out_all/*.c > /dev/null || { echo "::error::the zip has no out_all/*.c"; exit 1; }
+          echo "out_all: $(ls engine/out_all/*.c | wc -l) source files"
+
+      - name: Signing key
+        env:
+          KS_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          [ -n "$KS_B64" ] || { echo "::error::set RELEASE_KEYSTORE_BASE64 and the key secrets (README: Release builds)"; exit 1; }
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          {
+            echo "RELEASE_KEYSTORE=$RUNNER_TEMP/release.keystore"
+            echo "RELEASE_KEYSTORE_PASSWORD=$KS_PASS"
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          BUILD_TYPE: release
+          GRADLE_ARGS: -PversionName=${{ steps.ver.outputs.version }} -PversionCode=${{ steps.ver.outputs.code }}
+        run: sh android-tv/scripts/build_apk.sh
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          rm -rf engine/out_all "$RUNNER_TEMP/release.keystore"
+          mkdir -p dist
+          APK="dist/cricket07-tv-$V.apk"
+          cp android-tv/app/build/outputs/apk/release/app-release.apk "$APK"
+          (cd dist && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" --title "Cricket 07 TV $V" \
+              --notes "Android TV APK (arm64-v8a + armeabi-v7a). Import your own Cricket 07 game files on first launch; see README."
+          fi
+          echo "Draft release $TAG: $APK ($(du -h "$APK" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"

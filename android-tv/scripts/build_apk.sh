@@ -6,7 +6,8 @@
 #   3. this script: builds libcricket.so with the Cricket 07 profile, stages both .so files and runs
 #      Gradle. Output: android-tv/app/build/outputs/apk/<type>/app-<type>.apk
 # Env: NDK (as setup_deps.sh), BUILD_TYPE=release|debug (default release), INSTALL=1 to adb install,
-#      ABIS (default "arm64-v8a armeabi-v7a": one APK that runs on 64- and 32-bit TV boxes).
+#      ABIS (default "arm64-v8a armeabi-v7a": one APK that runs on 64- and 32-bit TV boxes),
+#      GRADLE_ARGS (extra Gradle arguments, e.g. "-PversionName=1.2 -PversionCode=12").
 set -e
 T=$(cd "$(dirname "$0")/.." && pwd)
 E=$(cd "$T/../engine" && pwd)
@@ -32,7 +33,7 @@ done
 [ -f "$T/local.properties" ] || echo "sdk.dir=$SDK" > "$T/local.properties"
 cd "$T"
 TASK=assemble$(echo "$BUILD_TYPE" | cut -c1 | tr a-z A-Z)$(echo "$BUILD_TYPE" | cut -c2-)
-if [ -x ./gradlew ]; then ./gradlew "$TASK"; else gradle "$TASK"; fi
+if [ -x ./gradlew ]; then ./gradlew "$TASK" $GRADLE_ARGS; else gradle "$TASK" $GRADLE_ARGS; fi
 APK="$T/app/build/outputs/apk/$BUILD_TYPE/app-$BUILD_TYPE.apk"
 echo "APK: $APK"
 [ "${INSTALL:-0}" = 1 ] && adb install -r "$APK"

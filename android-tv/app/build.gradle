@@ -12,18 +12,32 @@ android {
         applicationId 'com.micky.games.cricket07tv'
         minSdk 26          // engine/build_android.sh API level
         targetSdk 36
-        versionCode 1
-        versionName '1.0-tv'
+        // CI passes -PversionCode/-PversionName (see .github/workflows/release.yml)
+        versionCode((project.findProperty('versionCode') ?: '1') as int)
+        versionName(project.findProperty('versionName') ?: '1.0-tv')
         // 64-bit phones/TVs and the many TV boxes with a 32-bit userspace (e.g. JioSTB, older Shields
         // run 64-bit; Amlogic budget boxes often do not). scripts/build_apk.sh stages both.
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
     }
 
+    // RELEASE_KEYSTORE (+ _PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD) signs release builds;
+    // without it they fall back to the debug key so a local build still installs.
+    def releaseKeystore = System.getenv('RELEASE_KEYSTORE')
+    signingConfigs {
+        if (releaseKeystore) {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('RELEASE_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('RELEASE_KEY_ALIAS')
+                keyPassword System.getenv('RELEASE_KEY_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false   // SDL looks up its Java methods by name from native code
-            // Sign with your own key: see README. Falls back to the debug key so a local build installs.
-            signingConfig signingConfigs.debug
+            signingConfig releaseKeystore ? signingConfigs.release : signingConfigs.debug
         }
     }
 
