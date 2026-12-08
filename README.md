@@ -77,6 +77,51 @@ None of these are in this repository or the released APK: no EA executables, Dat
 generated game C code or compiled game code. You also need the game code (`libgame-<abi>.so`) built
 from your exe; see "Engine APK and game code" above.
 
+## Set it up with an AI coding agent
+
+You can hand the whole setup to an AI coding agent that can run commands on your computer
+(Claude Code, Codex, Cursor and similar). Fill in the three paths and the TV's IP address, then
+paste this prompt:
+
+````text
+Help me sideload Cricket 07 onto my Android TV from my own PC copy of the game, using
+https://github.com/AjeshAB/cricket07-tv-port.
+
+My files:
+- Game folder (installed game with Data/ and Audio/, or the disc/ISO contents): <path>
+- Unprotected Cricket07.exe (on the disc: Crack/cricket07.exe): <path>
+- Where to clone the repo: <path>
+- TV IP address (Developer options > Network debugging is on): <tv-ip>
+
+Steps:
+1. Clone the repo. Read README.md and android-tv/README.md before running anything.
+2. Check the exe: it must be 4,354,048 bytes with SHA-256
+   d776dba0cc506b968f7d228e036cf42aeb4abe45a8d1ad0d7226cdebf91553a2. If it isn't, stop and tell me.
+3. Check the tools, and tell me what's missing before installing anything: Android SDK with NDK r27
+   or newer, JDK 17+, Python 3, Ghidra 12 (https://ghidra-sre.org).
+4. Run android-tv/scripts/setup_deps.sh, then translate my exe with
+   GHIDRA=<ghidra folder> android-tv/scripts/translate.sh "<exe path>".
+5. Build with android-tv/scripts/build_apk.sh. The output is the APK plus
+   android-tv/app/build/outputs/game-code/libgame-<abi>.so.
+6. Run adb connect <tv-ip>:5555, and ask me to accept the prompt on the TV. Install the APK with
+   adb install -r, then run android-tv/scripts/push_game.sh "<game folder>". It copies the game
+   files and the game code.
+7. Start it with: adb shell am start -n com.cricket07.tvport/com.micky.games.LauncherActivity
+   Then tell me to press Play.
+
+Rules:
+- Use only my files. Never download Cricket 07, its data or a pre-built game code from anywhere.
+- Never upload, publish or commit engine/out_all, the libgame-*.so files or any game file.
+  They stay on my computer and my TV.
+- Never uninstall the app on the TV without asking: that deletes the imported game files and saves.
+- Before sending any key press to the TV, check which app is in front
+  (adb shell dumpsys window | grep mCurrentFocus). Don't press keys while another app has focus.
+- If a step fails, show me the error and the fix you propose before changing any files.
+````
+
+The agent needs to run commands on your machine. A chat-only assistant can't do this. The
+translation step takes a few minutes, mostly Ghidra's analysis.
+
 ## Repository layout
 
 - `android-tv/`: the Android TV app (Gradle project, launcher, scripts, SDL patch).
