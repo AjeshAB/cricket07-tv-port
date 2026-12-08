@@ -13,6 +13,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_main.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,43 @@
 #include <unistd.h>
 
 int rc_boot(const char *game);   /* host/main.c */
+
+#ifdef RC_GAME_DYNAMIC
+/* The translated game code (engine/out_all, made from the player's own Cricket07.exe) is not part of
+ * the app: build_android.sh links it into libgame.so, which travels with the game files. The app
+ * copies it to its private storage (external storage is mounted noexec) and passes --game-lib=PATH.
+ * libgame.so has libcricket.so as DT_NEEDED for the runtime symbols it calls (g_mem, call_indirect,
+ * guest_trap, ...), so the one function the engine needs back is looked up here.
+ * rc_game_engine_id guards against a libgame.so built against a different runtime.h. */
+static int game_code_error(const char *msg) {
+    fprintf(stderr, "game code: %s\n", msg);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cricket 07: game code", msg, NULL);
+    return 1;
+}
+
+int rc_load_game_code(void) {
+    char msg[600];
+    const char *path = getenv("RC_GAME_LIB");
+    void *h = path && *path ? dlopen(path, RTLD_NOW) : NULL;
+    if (!h) h = dlopen("libgame.so", RTLD_NOW);   /* bundled into the APK (BUILD: BUNDLE_GAME=1) */
+    if (!h) {
+        snprintf(msg, sizeof msg, "Cannot load the game code (libgame-*.so) from the game files: %s", dlerror());
+        return game_code_error(msg);
+    }
+    const char *id = dlsym(h, "rc_game_engine_id");
+    if (!id || strcmp(id, RC_ENGINE_ID)) {
+        snprintf(msg, sizeof msg, "The game code (libgame-*.so) was built for a different version of this app "
+                 "(engine %s, game code %s). Rebuild it with android-tv/scripts/build_apk.sh and import "
+                 "it again.", RC_ENGINE_ID, id ? id : "unknown");
+        return game_code_error(msg);
+    }
+    void (*reg)(void) = (void (*)(void))dlsym(h, "register_all_functions");
+    if (!reg) return game_code_error("libgame.so has no register_all_functions");
+    reg();
+    fprintf(stderr, "game code: %s\n", path && *path ? path : "libgame.so (bundled)");
+    return 0;
+}
+#endif
 
 /* stderr/stdout are discarded on Android, so mirror the engine's logging into logcat. */
 static int log_pipe[2];
@@ -94,6 +132,7 @@ int SDL_main(int argc, char *argv[]) {
         else if (!strncmp(a, "--render-height=", 16)) setenv("RC_RENDER_HEIGHT", a + 16, 1);
         else if (!strncmp(a, "--backend=", 10)) setenv("RC_WGPU_BACKEND", a + 10, 1);
         else if (!strncmp(a, "--renderer=", 11)) setenv("RC_RENDERER", a + 11, 1);
+        else if (!strncmp(a, "--game-lib=", 11)) setenv("RC_GAME_LIB", a + 11, 1);
         else if (a[0] != '-' && !game) game = a;
         else fprintf(stderr, "ignoring argument %s\n", a);
     }

@@ -94,7 +94,14 @@ int rc_boot(const char *game) {
     char exe[1100];
     snprintf(exe, sizeof exe, "%s/%s", g_game_root, getenv("RC_EXE") ? getenv("RC_EXE") : PROFILE_EXE);
     if (load_image(exe, &g_img)) return 1;
+#ifdef RC_GAME_DYNAMIC
+    /* Android TV: the translated game code is a separate libgame.so that ships with the game files,
+       not inside the app (host/main_android.c) */
+    extern int rc_load_game_code(void);
+    if (rc_load_game_code()) return 1;
+#else
     register_all_functions();
+#endif
     fprintf(stderr, "loaded %s: %u imports, %u of them implemented\n", exe, g_img.num_imports, n);
     rc_rung("image-loaded");
 

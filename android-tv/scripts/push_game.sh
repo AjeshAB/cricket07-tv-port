@@ -10,7 +10,7 @@
 set -e
 SRC=${1:?usage: push_game.sh <game-or-disc-folder> [adb-serial]}
 [ -n "$2" ] && export ANDROID_SERIAL="$2"
-PKG=com.micky.games.cricket07tv
+PKG=com.cricket07.tvport
 DEST=/sdcard/Android/data/$PKG/files/cricket07/game
 EXE_SIZE=4354048
 
@@ -74,4 +74,10 @@ for f in Cricket07.exe Data/data.gob Data/motion/script.big Audio/pbp.big; do
     adb shell "[ -s '$DEST/$f' ]" || { echo "missing on the TV after copy: $f"; exit 1; }
 done
 adb shell ls -l "$DEST"
+# the folder was replaced above: put the game code back if this checkout has built it
+if ls "$(dirname "$0")/../app/build/outputs/game-code"/libgame-*.so >/dev/null 2>&1; then
+    sh "$(dirname "$0")/push_game_code.sh"
+else
+    echo "note: no game code built here; the TV also needs libgame-<abi>.so (scripts/build_apk.sh, push_game_code.sh)"
+fi
 echo "done: open Cricket 07 TV and press Play"

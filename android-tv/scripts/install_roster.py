@@ -15,7 +15,7 @@ import argparse, hashlib, json, os, struct, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PKG = 'com.micky.games.cricket07tv'
+PKG = 'com.cricket07.tvport'
 GOB = f'/sdcard/Android/data/{PKG}/files/cricket07/game/Data/data.gob'
 INDEX_BYTES = 157696          # the archive index region (mod-tools/build_*.py read the same span)
 PACKS = ['modern-2026', 'world-2026']

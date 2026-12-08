@@ -89,8 +89,13 @@ public class LauncherActivity extends Activity {
             status.setText(warn != null ? "⚠ " + warn : "Game files installed. Ready to play.");
             status.setTextColor(getColor(warn != null ? R.color.bad : R.color.ok));
         } else {
+            String codeHint = missing.contains(GameFiles.gameCodeName())
+                    ? "\nThe game code (" + GameFiles.gameCodeName() + ") is built from your Cricket07.exe with "
+                      + "android-tv/scripts/build_apk.sh; put it on the drive next to Cricket07.exe."
+                    : "";
             status.setText("Game files needed (missing: " + String.join(", ", missing) + ").\n"
-                    + "Import them from a USB drive below, or push them over the network: see the right-hand panel.");
+                    + "Import them from a USB drive below, or push them over the network: see the right-hand panel."
+                    + codeHint);
             status.setTextColor(getColor(R.color.bad));
         }
         play.setEnabled(ready && !importing);

@@ -47,21 +47,28 @@ with a USB Xbox 360 controller: about 30 fps in a match at 720p. The engine rese
 a 1040 MB guest window there and runs at about 250 MB PSS, because archive views are file-backed.
 
 The output is `android-tv/app/build/outputs/apk/release/app-release.apk`. It is signed with the debug
-key so it installs directly; use your own key for anything you distribute.
+key so it installs directly; use your own key for anything you distribute. The APK holds only the
+engine. The game code from step 2 is written separately to
+`android-tv/app/build/outputs/game-code/libgame-<abi>.so` and travels with the game files (see below).
+Keep it private.
 
 ## Getting the game onto the TV
 
 The app needs the unprotected **Cricket07.exe** (4,354,048 bytes; on the disc it's `Crack/cricket07.exe`)
 plus `Data/` and `Audio/`, **or** the disc's `0en-uk_compressed.zip` and `1en-uk_compressed.zip`.
-Either layout works with both methods below.
+It also needs the game code built from that exe: `libgame-armeabi-v7a.so` and/or
+`libgame-arm64-v8a.so` (copying both is fine; the app picks the right one). Either layout works with
+both methods below.
 
-- **USB drive.** Copy the files to a drive, plug it into the TV, and choose *Import game files*.
+- **USB drive.** Copy the files and the `libgame-*.so` files to a drive, plug it into the TV, and
+  choose *Import game files*. If the drive has no game code, the app keeps what it already imported.
   The disc archives are unpacked straight from the drive.
 - **Network.** Turn on *Developer options › Network debugging* on the TV, run
   `adb connect <tv-ip>:5555`, then `android-tv/scripts/push_game.sh "/path/to/CRICKET_07"`.
-  Use this if the TV has no folder picker (some don't).
+  This also pushes the game code. After a rebuild, `android-tv/scripts/push_game_code.sh` updates
+  only the game code. Use this method if the TV has no folder picker (some don't).
 
-Files go to `/sdcard/Android/data/com.micky.games.cricket07tv/files/cricket07/game`. Saves go next to
+Files go to `/sdcard/Android/data/com.cricket07.tvport/files/cricket07/game`. Saves go next to
 them in `userdata/`, and they survive re-importing the game.
 
 ## Notes
@@ -76,4 +83,4 @@ them in `userdata/`, and they survive re-importing the game.
   loading.
 - The Java package must stay `com.micky.games` and the activity `CricketActivity`, because the
   engine's JNI symbols are bound to that name. The application ID is separate
-  (`com.micky.games.cricket07tv`), so the phone app can be installed alongside.
+  (`com.cricket07.tvport`), so the phone app can be installed alongside.

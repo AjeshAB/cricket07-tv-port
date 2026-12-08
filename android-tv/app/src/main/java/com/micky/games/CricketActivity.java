@@ -45,6 +45,13 @@ public class CricketActivity extends SDLActivity {
         SharedPreferences p = getSharedPreferences(LauncherActivity.PREFS, MODE_PRIVATE);
         List<String> a = new ArrayList<>();
         a.add(GameFiles.gameDir(this).getAbsolutePath());
+        try {
+            String code = GameFiles.prepareGameCode(this);
+            if (code != null) a.add("--game-lib=" + code);
+        } catch (java.io.IOException e) {
+            // the engine reports a missing library on screen; the launcher normally prevents this
+            android.util.Log.e("Cricket07", "game code: " + e.getMessage());
+        }
         a.add("--pads=" + p.getInt(LauncherActivity.K_PADS, 1));
         if (p.getBoolean(LauncherActivity.K_FILL, false)) a.add("--fill");
         if (p.getBoolean(LauncherActivity.K_MUTE, false)) a.add("--mute");

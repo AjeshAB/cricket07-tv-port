@@ -6,6 +6,10 @@
 # Unlike build.sh this produces no executable: SDLActivity loads libcricket.so and calls SDL_main
 # (host/main_android.c). Only changed files are recompiled.
 #
+# Two libraries: libcricket.so is the engine (runtime + Windows API layer, no game code) and goes in
+# the APK; libgame.so is the translated game code from out_all/ and travels with the player's game
+# files (the app loads it at start, host/main_android.c). Without out_all/ only libcricket.so is built.
+#
 # NDK, SDL2 and WGPU override the toolchain and library locations. PROFILE=path/to/profile.h picks
 # the game profile, as for build.sh. ABI=armeabi-v7a builds the 32-bit library instead, for the many
 # Android TV boxes that run a 32-bit userspace on a 64-bit CPU (`adb shell getprop
@@ -46,9 +50,14 @@ mkdir -p "$OBJ" "$HOSTO" "$B/lib/$ABI"
 PFLAG=; rm -f "$HOSTO/rc_profile.h"
 if [ -n "$PROFILE" ]; then cp "$PROFILE" "$HOSTO/rc_profile.h"; PFLAG='-DRC_PROFILE="rc_profile.h"'; fi
 cd "$R"
-[ -d "$OUT" ] || { echo "run build.sh (or the translator) first: it generates $OUT/"; exit 1; }
 CFLAGS="$TARGET $OPT $FPFLAGS -fPIC -w"
 export CC CFLAGS OUT B OBJ
+# Ties a libgame.so to the runtime it was compiled against (checked when the app loads it).
+ENGINE_ID=$(cat runtime/runtime.h | shasum | cut -c1-16)
+GAME=0; [ -d "$OUT" ] && GAME=1
+[ $GAME = 1 ] || echo "no $OUT/: building the engine only (libgame.so needs build.sh or the translator first)"
+
+if [ $GAME = 1 ]; then
 
 # generated code: one object per translator output file, rebuilt when the source or flags change
 ls $OUT/*.c | while read f; do
@@ -57,6 +66,7 @@ ls $OUT/*.c | while read f; do
     if [ ! -f "$OBJ/$b.o" ] || [ "$(cat "$OBJ/$b.hash" 2>/dev/null)" != "$h" ]; then echo "$f $b $h"; fi
 done | xargs -r -P 10 -L 1 sh -c '"$CC" $CFLAGS -Iruntime -I"$OUT" -c "$0" -o "$OBJ/$1.o" && echo "$2" > "$OBJ/$1.hash" && echo "  compiled $1"'
 for o in "$OBJ"/*.o; do [ -f "$OUT/$(basename "$o" .o).c" ] || rm -f "$o" "${o%.o}.hash"; done
+fi
 
 # runtime
 "$CC" $CFLAGS -Iruntime -c runtime/runtime.c -o "$HOSTO/runtime.rt.o"
@@ -67,7 +77,7 @@ for o in "$OBJ"/*.o; do [ -f "$OUT/$(basename "$o" .o).c" ] || rm -f "$o" "${o%.
 for f in host/*.c; do
     case "$(basename "$f")" in window.c|watch.c|web.c) continue ;; esac
     "$CC" $TARGET $OPT $FPFLAGS -fPIC -Wall -Wno-unused-function -Wno-misleading-indentation \
-        -c -Iruntime -Ihost $PFLAG -I"$HOSTO" -I"$WGPU/include" -I"$SDL2/include" "$f" \
+        -DRC_GAME_DYNAMIC -DRC_ENGINE_ID=\"$ENGINE_ID\" -c -Iruntime -Ihost $PFLAG -I"$HOSTO" -I"$WGPU/include" -I"$SDL2/include" "$f" \
         -o "$HOSTO/$(basename "$f" .c).o" || exit 1
 done
 
@@ -89,9 +99,10 @@ if [ "$ABI" = armeabi-v7a ]; then
     WGPU_A="$FIXED"
 fi
 
-# One shared library: SDLActivity dlopens it and calls SDL_main.
-"$CC" $TARGET -shared -o "$B/lib/$ABI/libcricket.so.tmp" \
-    "$HOSTO"/*.o "$OBJ"/*.o \
+# The engine library: SDLActivity dlopens it and calls SDL_main. Its soname is what libgame.so's
+# DT_NEEDED names, so the already-loaded copy is the one libgame.so binds to.
+"$CC" $TARGET -shared -o "$B/lib/$ABI/libcricket.so.tmp" -Wl,-soname,libcricket.so \
+    "$HOSTO"/*.o \
     "$WGPU_A" -L"$SDL2/lib" -lSDL2 \
     -lm -lz -landroid -llog -lvulkan -lEGL -lGLESv3 -ldl $([ "$ABI" = armeabi-v7a ] && echo -latomic) \
     -Wl,--build-id=sha1 -Wl,-z,max-page-size=16384
@@ -102,3 +113,18 @@ echo "built build_android/lib/$ABI/libcricket.so ($(du -h "$B/lib/$ABI/libcricke
 "$NDK/toolchains/llvm/prebuilt/$HOST/bin/llvm-strip" --strip-unneeded \
     -o "$B/lib/$ABI/libcricket.stripped.so" "$B/lib/$ABI/libcricket.so"
 echo "stripped: $(du -h "$B/lib/$ABI/libcricket.stripped.so" | cut -f1)"
+
+# The game code library. --no-undefined: every runtime symbol it uses must come from libcricket.so.
+if [ $GAME = 1 ]; then
+    printf 'const char rc_game_engine_id[] = "%s";\n' "$ENGINE_ID" > "$HOSTO/game_stamp.c"
+    "$CC" $CFLAGS -c "$HOSTO/game_stamp.c" -o "$HOSTO/game_stamp.go"
+    "$CC" $TARGET -shared -o "$B/lib/$ABI/libgame.so.tmp" -Wl,-soname,libgame.so \
+        "$OBJ"/*.o "$HOSTO/game_stamp.go" -L"$B/lib/$ABI" -lcricket -lm \
+        -Wl,--no-undefined -Wl,--build-id=sha1 -Wl,-z,max-page-size=16384
+    mv -f "$B/lib/$ABI/libgame.so.tmp" "$B/lib/$ABI/libgame.so"
+    "$NDK/toolchains/llvm/prebuilt/$HOST/bin/llvm-strip" --strip-unneeded \
+        -o "$B/lib/$ABI/libgame.stripped.so" "$B/lib/$ABI/libgame.so"
+    echo "game code: build_android/lib/$ABI/libgame.so (stripped $(du -h "$B/lib/$ABI/libgame.stripped.so" | cut -f1), engine id $ENGINE_ID)"
+else
+    rm -f "$B/lib/$ABI/libgame.so" "$B/lib/$ABI/libgame.stripped.so"
+fi

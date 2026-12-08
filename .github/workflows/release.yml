@@ -1,17 +1,13 @@
 # Builds the signed Android TV APK and attaches it to a DRAFT GitHub release.
 #
 # Runs on a pushed tag v* (e.g. v1.1.0) or by hand (Actions > Release APK > Run workflow).
-# The translated game code (engine/out_all) is made from your own Cricket07.exe and is never in this
-# repository: the job downloads it from a private location you control. See README "Release builds".
+# The APK is the engine only: no EA code. The game code (libgame-<abi>.so) is built from each
+# player's own Cricket07.exe and imported with their game files, so it is never built or stored here.
 #
-# Secrets:
-#   OUT_ALL_URL      direct download of out_all.zip (a zip whose top folder is out_all/)
-#   OUT_ALL_SHA256   sha256 of that zip; the build stops if it does not match
-#   OUT_ALL_TOKEN    optional bearer token for the URL (e.g. a fine-grained PAT for a private repo's
-#                    release asset; use the API asset URL api.github.com/repos/<o>/<r>/releases/assets/<id>)
+# Secrets (the signing key):
 #   RELEASE_KEYSTORE_BASE64, RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD
-#                    the signing key. Use the same key as the APK already on your TV, or Android refuses
-#                    the update and uninstalling first deletes the imported game files.
+#   Keep using one key: Android refuses an update signed with a different one, and uninstalling first
+#   deletes the imported game files.
 name: Release APK
 
 on:
@@ -81,26 +77,8 @@ jobs:
       - name: Dependencies (SDL2, wgpu-native, patched SDL Java glue)
         run: sh android-tv/scripts/setup_deps.sh
 
-      - name: Fetch translated game code (private)
-        env:
-          OUT_ALL_URL: ${{ secrets.OUT_ALL_URL }}
-          OUT_ALL_SHA256: ${{ secrets.OUT_ALL_SHA256 }}
-          OUT_ALL_TOKEN: ${{ secrets.OUT_ALL_TOKEN }}
-        run: |
-          [ -n "$OUT_ALL_URL" ] && [ -n "$OUT_ALL_SHA256" ] || {
-            echo "::error::set the OUT_ALL_URL and OUT_ALL_SHA256 secrets (README: Release builds)"; exit 1; }
-          Z="$RUNNER_TEMP/out_all.zip"
-          if [ -n "$OUT_ALL_TOKEN" ]; then
-            curl -fsSL --retry 3 -H "Authorization: Bearer $OUT_ALL_TOKEN" -H "Accept: application/octet-stream" -o "$Z" "$OUT_ALL_URL"
-          else
-            curl -fsSL --retry 3 -o "$Z" "$OUT_ALL_URL"
-          fi
-          echo "$OUT_ALL_SHA256  $Z" | sha256sum -c --quiet - || { echo "::error::out_all.zip checksum mismatch"; exit 1; }
-          rm -rf engine/out_all
-          unzip -q "$Z" -d engine/
-          rm -f "$Z"
-          ls engine/out_all/*.c > /dev/null || { echo "::error::the zip has no out_all/*.c"; exit 1; }
-          echo "out_all: $(ls engine/out_all/*.c | wc -l) source files"
+      - name: No game code in this build
+        run: test ! -e engine/out_all
 
       - name: Signing key
         env:
@@ -130,15 +108,16 @@ jobs:
           TAG: ${{ steps.ver.outputs.tag }}
           V: ${{ steps.ver.outputs.version }}
         run: |
-          rm -rf engine/out_all "$RUNNER_TEMP/release.keystore"
+          rm -f "$RUNNER_TEMP/release.keystore"
           mkdir -p dist
           APK="dist/cricket07-tv-$V.apk"
           cp android-tv/app/build/outputs/apk/release/app-release.apk "$APK"
+          ! unzip -l "$APK" | grep -q libgame || { echo "::error::game code inside the APK"; exit 1; }
           (cd dist && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" --title "Cricket 07 TV $V" \
-              --notes "Android TV APK (arm64-v8a + armeabi-v7a). Import your own Cricket 07 game files on first launch; see README."
+              --notes "Android TV APK (arm64-v8a + armeabi-v7a), engine only. On first launch import your own Cricket 07 files plus the game code (libgame-<abi>.so) built from your Cricket07.exe; see README."
           fi
           echo "Draft release $TAG: $APK ($(du -h "$APK" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"

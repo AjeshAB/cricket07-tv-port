@@ -27,6 +27,8 @@ import java.util.zip.ZipInputStream;
  *     are unpacked straight from the drive without a temporary copy.
  *  The executable is taken from any Cricket07.exe / Cricket07.cracked.exe; one of the expected size
  *  (GameFiles.EXE_SIZE, e.g. the disc's Crack/cricket07.exe) wins over the others.
+ *  Game code files (libgame-<abi>.so, from scripts/build_apk.sh) anywhere in the folder are copied
+ *  too; with none there, the ones already imported are kept.
  *
  *  Runs on the caller's thread: start it from a worker thread. */
 final class Importer {
@@ -89,7 +91,12 @@ final class Importer {
                         + "from an installed game, or the disc's *_compressed.zip files.");
         }
 
+        List<Doc> code = new ArrayList<>();
+        for (Doc d : docs)
+            if (!d.dir && d.nameLc.startsWith("libgame-") && d.nameLc.endsWith(".so")) code.add(d);
+
         total = exe.size;
+        for (Doc d : code) total += d.size;
         for (Doc d : files) total += d.size;
         for (Doc d : zips) total += d.size;
 
@@ -110,6 +117,19 @@ final class Importer {
 
         copyDoc(exe, new File(staging, GameFiles.EXE));
         int n = 1;
+        for (Doc d : code) {
+            String name = d.rel.substring(d.rel.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+            copyDoc(d, new File(staging, name));
+            n++;
+        }
+        if (code.isEmpty()) {   // keep the game code from an earlier import
+            File[] old = game.listFiles();
+            if (old != null) for (File f : old) {
+                String lc = f.getName().toLowerCase(Locale.ROOT);
+                if (f.isFile() && lc.startsWith("libgame-") && lc.endsWith(".so"))
+                    java.nio.file.Files.copy(f.toPath(), new File(staging, lc).toPath());
+            }
+        }
         String rootLen = root == null ? "" : root;
         for (Doc d : files) {
             copyDoc(d, new File(staging, d.rel.substring(rootLen.length())));

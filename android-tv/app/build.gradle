@@ -9,7 +9,7 @@ android {
     defaultConfig {
         // Separate from the phone app so both can be installed; the Java package stays
         // com.micky.games because libcricket.so's JNI symbols are bound to that class name.
-        applicationId 'com.micky.games.cricket07tv'
+        applicationId 'com.cricket07.tvport'
         minSdk 26          // engine/build_android.sh API level
         targetSdk 36
         // CI passes -PversionCode/-PversionName (see .github/workflows/release.yml)

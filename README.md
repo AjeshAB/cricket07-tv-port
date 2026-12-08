@@ -36,35 +36,35 @@ No game files are included. You need your own copy of Cricket 07.
 See **[android-tv/README.md](android-tv/README.md)**. Performance notes and profiling commands
 are in [android-tv/FPS_HANDOFF.md](android-tv/FPS_HANDOFF.md).
 
+### Engine APK and game code
+
+The APK holds only the engine (`libcricket.so` and SDL). The translated game code is a separate
+file, `libgame-<abi>.so`, built from your own `Cricket07.exe`. The app loads it from the game files
+at launch, so the APK contains no EA code.
+
+- `android-tv/scripts/build_apk.sh` builds the APK. If `engine/out_all/` exists, it also writes
+  `android-tv/app/build/outputs/game-code/libgame-arm64-v8a.so` and `libgame-armeabi-v7a.so`.
+  Keep these private.
+- Put them on the USB drive next to `Cricket07.exe` when importing. Or push them over adb with
+  `android-tv/scripts/push_game_code.sh` (`push_game.sh` does this too).
+- The app refuses game code built for a different engine version and says so on screen. Rebuild it
+  after updating the app.
+- `BUNDLE_GAME=1 build_apk.sh` builds the old all-in-one APK for your own use.
+
 ### Release builds (GitHub Actions)
 
-`.github/workflows/release.yml` builds the signed APK and attaches it to a **draft** release. It
-runs when you push a `v*` tag, or by hand from Actions → Release APK → Run workflow. The draft stays
-private until you publish it.
+`.github/workflows/release.yml` builds the engine APK, signs it and attaches it to a **draft**
+release. It runs when you push a `v*` tag, or by hand from Actions → Release APK → Run workflow.
+The job never sees any game code.
 
-The translated game code is never in this repository, so the job downloads it from a private place
-you control:
-
-1. Zip it and note the checksum: `cd engine && zip -qr out_all.zip out_all && shasum -a 256 out_all.zip`
-2. Upload `out_all.zip` somewhere private, for example as a release asset in a **private** GitHub
-   repository. Create a fine-grained token with read-only Contents access to that repository only.
-3. Add these repository secrets (Settings → Secrets and variables → Actions):
-
-   | Secret | Value |
-   |---|---|
-   | `OUT_ALL_URL` | the download URL. For a private release asset, use the API URL `https://api.github.com/repos/<owner>/<repo>/releases/assets/<id>` |
-   | `OUT_ALL_SHA256` | the checksum from step 1 |
-   | `OUT_ALL_TOKEN` | the token, if the URL needs one |
-   | `RELEASE_KEYSTORE_BASE64` | `base64 -i your.keystore` |
-   | `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD` | the key's details |
-
-Sign with the same key as the APK already on your TV. If the key differs, Android refuses the
-update, and uninstalling first deletes the imported game files. Locally built APKs use
-`~/.android/debug.keystore` (alias `androiddebugkey`, passwords `android`).
+Add the signing key as repository secrets (Settings → Secrets and variables → Actions):
+`RELEASE_KEYSTORE_BASE64` (`base64 -i your.keystore`), `RELEASE_KEYSTORE_PASSWORD`,
+`RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`. Sign with the same key every time. If the key changes,
+Android refuses the update, and uninstalling first deletes the imported game files. Locally built
+APKs use `~/.android/debug.keystore` (alias `androiddebugkey`, passwords `android`).
 
 Then release with `git tag v1.1.0 && git push origin v1.1.0`. Each CI build gets a higher
 `versionCode`, so it installs over the previous one.
-
 
 ## Game files you need
 
@@ -73,8 +73,9 @@ Your own copy of Cricket 07: the unprotected `Cricket07.exe` (4,354,048 bytes, S
 folders, or the disc's `0en-uk_compressed.zip` and `1en-uk_compressed.zip`.
 [android-tv/README.md](android-tv/README.md) explains how to get them onto the TV (USB import or adb).
 
-None of these are in this repository: no EA executables, Data/Audio archives, generated game C code
-or compiled runtimes.
+None of these are in this repository or the released APK: no EA executables, Data/Audio archives,
+generated game C code or compiled game code. You also need the game code (`libgame-<abi>.so`) built
+from your exe; see "Engine APK and game code" above.
 
 ## Repository layout
 

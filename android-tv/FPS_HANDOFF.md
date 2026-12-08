@@ -118,7 +118,7 @@ adb install -r android-tv/app/build/outputs/apk/release/app-release.apk
 adb logcat -s cricket07:*            # [fps] and [mem] once a second, [gles] at start, [glprof] when enabled
 adb shell setprop debug.cricket07.glprof 1                 # GL timing breakdown (read on first command)
 # CPU profile (the manifest is profileable):
-adb shell simpleperf record --app com.micky.games.cricket07tv -e cpu-clock -f 2000 --duration 10 -o /data/local/tmp/perf.data
+adb shell simpleperf record --app com.cricket07.tvport -e cpu-clock -f 2000 --duration 10 -o /data/local/tmp/perf.data
 adb shell simpleperf report -i /data/local/tmp/perf.data --comms Thread-2 --sort symbol -n | head -40
 ```
 
