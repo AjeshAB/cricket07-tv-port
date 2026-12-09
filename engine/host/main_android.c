@@ -39,10 +39,16 @@ static int game_code_error(const char *msg) {
 int rc_load_game_code(void) {
     char msg[600];
     const char *path = getenv("RC_GAME_LIB");
-    void *h = path && *path ? dlopen(path, RTLD_NOW) : NULL;
+    char first[300] = "";
+    void *h = NULL;
+    if (path && *path) {
+        h = dlopen(path, RTLD_NOW);
+        if (!h) snprintf(first, sizeof first, "%s", dlerror());   /* the real reason, kept */
+    }
     if (!h) h = dlopen("libgame.so", RTLD_NOW);   /* bundled into the APK (BUILD: BUNDLE_GAME=1) */
     if (!h) {
-        snprintf(msg, sizeof msg, "Cannot load the game code (libgame-*.so) from the game files: %s", dlerror());
+        snprintf(msg, sizeof msg, "Cannot load the game code (libgame-*.so) from the game files: %s",
+                 first[0] ? first : path && *path ? dlerror() : "the app passed no game code path");
         return game_code_error(msg);
     }
     const char *id = dlsym(h, "rc_game_engine_id");

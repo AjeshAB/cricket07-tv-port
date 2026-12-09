@@ -45,9 +45,13 @@
 
         <!-- The game. Every config change is handled in place: recreating an SDLActivity would
              restart the native engine mid-match (a controller connecting changes "keyboard" and
-             "navigation"; HDMI mode switches change screenSize and density). -->
+             "navigation"; HDMI mode switches change screenSize and density).
+             Its own process: the engine reserves a 1+ GB guest window and keeps native state, so a
+             second start in the launcher's process failed ("cannot reserve ... guest window"). The
+             process ends with the activity (CricketActivity.onDestroy). -->
         <activity
             android:name=".CricketActivity"
+            android:process=":game"
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"

@@ -264,10 +264,12 @@ static void pad_swap(int a, int b) {
     pad_report(a);
 }
 
-/* One-player mode: the pad that just pressed a button becomes pad 0, as long as it is a real
-   controller -- a remote's D-pad press must not take the game away from the pad in your hands. */
+/* One-player mode: the pad that just pressed a button becomes pad 0, unless it ranks below the
+   current one -- a remote's D-pad press must not take the game away from the pad in your hands.
+   With no real controller at all (pad 0 has no sticks either), any button-only device takes over:
+   phone-remote apps such as Google TV's "virtual-remote" have buttons and a D-pad but no axes. */
 static void pad_take_slot0(int slot) {
-    if (slot <= 0 || !one_player() || pad_rank(slot) < pad_rank(0) || pad_rank(slot) < 1) return;
+    if (slot <= 0 || !one_player() || pad_rank(slot) < pad_rank(0)) return;
     pad_swap(0, slot);
     fprintf(stderr, "controller %s now drives the game (was slot %d)\n", SDL_JoystickName(g_joy[0]), slot);
 }

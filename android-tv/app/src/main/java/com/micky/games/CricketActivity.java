@@ -47,6 +47,7 @@ public class CricketActivity extends SDLActivity {
         a.add(GameFiles.gameDir(this).getAbsolutePath());
         try {
             String code = GameFiles.prepareGameCode(this);
+            android.util.Log.i("Cricket07", "game code: " + (code != null ? code : "bundled in the APK"));
             if (code != null) a.add("--game-lib=" + code);
         } catch (java.io.IOException e) {
             // the engine reports a missing library on screen; the launcher normally prevents this
@@ -60,6 +61,14 @@ public class CricketActivity extends SDLActivity {
         String res = p.getString(LauncherActivity.K_RES, "720");
         if (!"native".equals(res)) a.add("--render-height=" + ("540".equals(res) ? 540 : "1080".equals(res) ? 1080 : 720));
         return a.toArray(new String[0]);
+    }
+
+    /** The game runs in its own process (":game"); end it with the activity so the next start gets
+     *  a fresh engine and address space instead of the old native state. */
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     @Override

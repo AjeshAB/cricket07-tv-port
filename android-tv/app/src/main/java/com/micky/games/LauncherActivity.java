@@ -50,20 +50,21 @@ public class LauncherActivity extends Activity {
 
         play.setOnClickListener(v -> startGame());
         importBtn.setOnClickListener(v -> pickFolder());
-        players.setOnClickListener(v -> { prefs.edit().putInt(K_PADS, pads() == 1 ? 2 : 1).apply(); refresh(); });
-        picture.setOnClickListener(v -> { prefs.edit().putBoolean(K_FILL, !prefs.getBoolean(K_FILL, false)).apply(); refresh(); });
+        // commit(), not apply(): the game runs in its own process and reads these when it starts
+        players.setOnClickListener(v -> { prefs.edit().putInt(K_PADS, pads() == 1 ? 2 : 1).commit(); refresh(); });
+        picture.setOnClickListener(v -> { prefs.edit().putBoolean(K_FILL, !prefs.getBoolean(K_FILL, false)).commit(); refresh(); });
         resolution.setOnClickListener(v -> {
             String[] order = { "720", "540", "1080", "native" };
             String cur = prefs.getString(K_RES, "720");
             int i = 0;
             while (i < order.length && !order[i].equals(cur)) i++;
-            prefs.edit().putString(K_RES, order[(i + 1) % order.length]).apply();
+            prefs.edit().putString(K_RES, order[(i + 1) % order.length]).commit();
             refresh();
         });
-        audio.setOnClickListener(v -> { prefs.edit().putBoolean(K_MUTE, !prefs.getBoolean(K_MUTE, false)).apply(); refresh(); });
-        fps.setOnClickListener(v -> { prefs.edit().putBoolean(K_FPS, !prefs.getBoolean(K_FPS, true)).apply(); refresh(); });
+        audio.setOnClickListener(v -> { prefs.edit().putBoolean(K_MUTE, !prefs.getBoolean(K_MUTE, false)).commit(); refresh(); });
+        fps.setOnClickListener(v -> { prefs.edit().putBoolean(K_FPS, !prefs.getBoolean(K_FPS, true)).commit(); refresh(); });
         renderer.setOnClickListener(v -> {
-            prefs.edit().putString(K_RENDERER, "vulkan".equals(prefs.getString(K_RENDERER, "gles")) ? "gles" : "vulkan").apply();
+            prefs.edit().putString(K_RENDERER, "vulkan".equals(prefs.getString(K_RENDERER, "gles")) ? "gles" : "vulkan").commit();
             refresh();
         });
         remove.setOnClickListener(v -> confirmRemove());
