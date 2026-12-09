@@ -14,6 +14,7 @@
 #include <SDL2/SDL_main.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <sys/system_properties.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,6 +123,11 @@ int SDL_main(int argc, char *argv[]) {
          --renderer=gles|vulkan  OpenGL ES straight through EGL (default, render_gles.c) or wgpu
          --backend=gl  with --renderer=vulkan: wgpu's own GL backend instead (slow; diagnostics) */
     const char *game = NULL;
+    {   /* adb shell setprop debug.cricket07.log 1: host log to logcat without a launcher option */
+        char v[92] = "";
+        __system_property_get("debug.cricket07.log", v);
+        if (v[0] == '1') setenv("RC_LOG", "1", 1);
+    }
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strncmp(a, "--pads=", 7)) setenv("RC_PADS", a + 7, 1);

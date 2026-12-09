@@ -367,10 +367,13 @@ void runtime_init(CPU *c) {
 #elif defined(RC_GUEST_COMPACT)
     /* largest window this process can reserve, 1.125 GB down to 832 MB (heap + ~600 MB of archive
        views + thread stacks and pools); what is left stays for host thread stacks and the GPU driver */
+    /* 64 KiB below the window too: guest addresses just under 4 GB (e.g. -1 from a failed lookup)
+       wrap to just below g_mem here. Whether that was readable depended on the neighbouring
+       mapping: a JioSTB happened to have one, a TCL (RTD6748) TV did not and crashed at startup. */
     g_mem = NULL;
     for (uint32_t sz = 0x48000000u; sz >= 0x34000000u; sz -= 0x01000000u) {
-        void *p = mmap(NULL, (size_t)sz + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-        if (p != MAP_FAILED) { g_mem = p; g_guest_valloc_hi = sz; break; }
+        void *p = mmap(NULL, (size_t)sz + 0x20000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED) { g_mem = (uint8_t *)p + 0x10000; g_guest_valloc_hi = sz; break; }
     }
     if (!g_mem) { fprintf(stderr, "cannot reserve an 832 MB guest window: not enough address space\n"); exit(1); }
     fprintf(stderr, "guest window: %u MB\n", g_guest_valloc_hi >> 20);
