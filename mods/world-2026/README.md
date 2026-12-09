@@ -36,21 +36,28 @@ statistics are reset. These are playable stand-ins, not official 2026 ratings or
 those colours. They are not the boards' trademarked crests or official game skins. The IPL
 crests carry over from the OG + IPL pack. Commentary, stadiums and animations are the originals.
 
-## Sources (squads current to 7 Nov 2026)
+## Sources (squads current to 9 Dec 2026)
 
 `team-plan.json` records the source of each squad. In short:
 
-- India: BCCI ODI squad for New Zealand (16 Oct 2026) and T20I squad (6 Oct 2026).
+- India: BCCI ODI and T20I squads for the Sri Lanka home series (4 Dec 2026).
+- Sri Lanka: SLC ODI and T20I squads for the India tour (3 Dec 2026). Kusal Mendis captains.
+- South Africa: CSA ODI and T20I squads v Bangladesh (20 Nov 2026, with the 26 Nov and 4 Dec
+  changes), plus the regulars rested or injured for that series (Markram, Rabada, Jansen,
+  Rickelton, Breetzke, Bavuma).
+- Bangladesh: BCB ODI and T20I squads for the South Africa tour (Nov 2026).
+- West Indies: CWI ODI and T20I squads for the India tour (19 Sep 2026), plus Jason Holder.
 - Australia: Cricket Australia ODI and T20I squads for England (2 Nov 2026).
 - England: ECB ODI and T20I squads for Australia (13 Oct 2026).
 - New Zealand: ODI squads v India (ICC, 5 Nov 2026).
-- Bangladesh: ODI tri-series squad (10 Oct 2026); Asian Games T20 squad (2 Sep 2026).
 - Afghanistan: multi-format squads (ICC, 1 Oct 2026). Zimbabwe: UAE tour squads (ICC, 9 Oct 2026).
-- Ireland: Namibia ODI tour (Oct 2026). Sri Lanka: T20I squad v Pakistan (2 Oct 2026).
-- All sides: 2026 Men's T20 World Cup squads.
-- **South Africa, Pakistan, West Indies, and the Sri Lanka ODI picks** use the T20 World Cup 2026
-  squad plus established 2026 ODI regulars, because no newer white-ball announcement could be
-  reached. Check these first if a board names a new squad.
+- Ireland: Namibia ODI tour (Oct 2026).
+- Pakistan: T20 World Cup 2026 squad plus established 2026 ODI regulars. No newer squad was found
+  by 9 Dec 2026.
+- Associates: 2026 Men's T20 World Cup squads.
+
+Where both formats together name more than 20 players (the engine's limit), the fringe picks are
+left out. Each team's `source` lists who was left out.
 
 ## Rebuild
 
