@@ -1,0 +1,34 @@
+         1796826233.709  6721  6757 I cricket07: [fps] 21.1  (frame 1622, 175 draws in the last frame)
+         1796826233.710  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826235.738  6721  6757 I cricket07: [fps] 21.7  (frame 1666, 174 draws in the last frame)
+         1796826235.738  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826236.472  6721  6757 I cricket07: [geometry] retained 2.15 MB, uploads 1325.24 MB / 120 frames, hits 26543 misses 11577, mode 8
+         1796826236.472  6721  6757 I cricket07: [glprof] per frame 47.0 ms, GL 44.9 ms: setup 1.20 (173) vsconst 0.44 (158) vtxcopy 16.12 (158) idxcopy 0.19 (158) drawElements 8.12 (158) drawArrays(cpu-vs) 11.32 (14) clear 0.27 (0) target 0.00 (0) swap 7.17 (1) blit 0.07 (1)
+         1796826237.757  6721  6757 I cricket07: [fps] 21.8  (frame 1710, 175 draws in the last frame)
+         1796826237.758  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826239.762  6721  6757 I cricket07: [fps] 21.5  (frame 1753, 175 draws in the last frame)
+         1796826239.762  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826241.764  6721  6757 I cricket07: [fps] 20.5  (frame 1794, 176 draws in the last frame)
+         1796826241.765  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826242.157  6721  6757 I cricket07: [geometry] retained 2.15 MB, uploads 1401.30 MB / 120 frames, hits 26750 misses 11736, mode 8
+         1796826242.157  6721  6757 I cricket07: [glprof] per frame 47.4 ms, GL 45.5 ms: setup 1.16 (175) vsconst 0.42 (160) vtxcopy 19.86 (160) idxcopy 0.24 (160) drawElements 8.19 (160) drawArrays(cpu-vs) 9.39 (15) clear 0.27 (1) target 0.00 (1) swap 5.92 (1) blit 0.06 (1)
+         1796826243.818  6721  6757 I cricket07: [fps] 20.9  (frame 1837, 175 draws in the last frame)
+         1796826243.818  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826245.863  6721  6757 I cricket07: [fps] 21.5  (frame 1881, 174 draws in the last frame)
+         1796826245.863  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826247.834  6721  6757 I cricket07: [geometry] retained 2.12 MB, uploads 1293.81 MB / 120 frames, hits 26418 misses 11550, mode 8
+         1796826247.834  6721  6757 I cricket07: [glprof] per frame 47.3 ms, GL 45.0 ms: setup 1.32 (173) vsconst 0.44 (158) vtxcopy 15.01 (158) idxcopy 0.18 (158) drawElements 8.02 (158) drawArrays(cpu-vs) 12.42 (14) clear 0.30 (0) target 0.00 (0) swap 7.24 (1) blit 0.06 (1)
+         1796826247.873  6721  6757 I cricket07: [fps] 20.9  (frame 1923, 174 draws in the last frame)
+         1796826247.873  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826249.889  6721  6757 I cricket07: [fps] 21.3  (frame 1966, 175 draws in the last frame)
+         1796826249.889  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826251.909  6721  6757 I cricket07: [fps] 20.8  (frame 2008, 177 draws in the last frame)
+         1796826251.909  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826253.521  6721  6757 I cricket07: [geometry] retained 2.15 MB, uploads 1391.10 MB / 120 frames, hits 26561 misses 11641, mode 8
+         1796826253.521  6721  6757 I cricket07: [glprof] per frame 47.4 ms, GL 45.4 ms: setup 1.26 (174) vsconst 0.41 (159) vtxcopy 18.98 (159) idxcopy 0.19 (159) drawElements 7.93 (159) drawArrays(cpu-vs) 9.84 (14) clear 0.28 (0) target 0.00 (0) swap 6.48 (1) blit 0.05 (1)
+         1796826253.922  6721  6757 I cricket07: [fps] 21.4  (frame 2051, 175 draws in the last frame)
+         1796826253.922  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826255.960  6721  6757 I cricket07: [fps] 21.6  (frame 2095, 174 draws in the last frame)
+         1796826255.960  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0
+         1796826257.981  6721  6757 I cricket07: [fps] 21.8  (frame 2139, 175 draws in the last frame)
+         1796826257.981  6721  6757 I cricket07: [mem] guest heap 113 MB, virtual allocations 581 MB, GPU textures 15 MB, bind groups made 0

@@ -51,6 +51,9 @@ static void *watchdog(void *arg) {
 
 static void *game_main(void *arg) {
     (void)arg;
+#ifdef __ANDROID__
+    { extern void android_pin_big_cores(const char *); android_pin_big_cores("game"); }
+#endif
     CPU *c = &g_cpu;
     thread_main_init(c);
     sched_main_init();

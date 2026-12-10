@@ -43,7 +43,10 @@ android-tv/scripts/build_apk.sh
 ```
 
 Tested on a JioSTB (JMSD200A, Amlogic, 4 × Cortex-A55, Mali-G31, 2 GB RAM, Android 11, 32-bit userspace)
-with a USB Xbox 360 controller: about 30 fps in a match at 720p. The engine reserves
+with a USB Xbox 360 controller: about 30 fps in a match at 720p.
+Also tested on a TCL Smart TV (G10: Realtek RTD6748, 2 × Cortex-A75 + 2 × Cortex-A55, PowerVR, 1.9 GB RAM,
+Android 14, 32-bit userspace) with an Android phone as the controller: 26–34 fps in a match at 720p,
+about 13–25 fps at 1080p. Render resolution can be 540p, 720p, 900p, 1080p or native. The engine reserves
 a 1040 MB guest window there and runs at about 250 MB PSS, because archive views are file-backed.
 
 The output is `android-tv/app/build/outputs/apk/release/app-release.apk`. It is signed with the debug

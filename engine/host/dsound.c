@@ -158,6 +158,9 @@ static int open_sdl_device(void);
    So: when the callback has been quiet for a while, advance the buffers silently in real time, and
    after a longer silence reopen the device. */
 static void *audio_watchdog(void *arg) {
+#ifdef __ANDROID__
+    { extern void android_unpin_cores(void); android_unpin_cores(); }   /* not the game thread's big-core mask */
+#endif
     (void)arg;
     static float scratch[2 * 4096];
     int64_t last = mono_us(), stalled_since = 0;
@@ -248,6 +251,9 @@ static void ring_write(const float *f, int frames) {
    (in the browser it also feeds the AudioWorklet's ring). Paced by the clock, not by sleeps alone. */
 static void *g_mixer_sched;   /* deterministic mode: mixes in virtual time, as a scheduled participant */
 static void *silent_mixer(void *arg) {
+#ifdef __ANDROID__
+    { extern void android_unpin_cores(void); android_unpin_cores(); }   /* not the game thread's big-core mask */
+#endif
     (void)arg;
     float tmp[2 * 441];
     if (g_mixer_sched) {

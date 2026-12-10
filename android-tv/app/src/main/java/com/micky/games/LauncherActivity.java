@@ -54,7 +54,7 @@ public class LauncherActivity extends Activity {
         players.setOnClickListener(v -> { prefs.edit().putInt(K_PADS, pads() == 1 ? 2 : 1).commit(); refresh(); });
         picture.setOnClickListener(v -> { prefs.edit().putBoolean(K_FILL, !prefs.getBoolean(K_FILL, false)).commit(); refresh(); });
         resolution.setOnClickListener(v -> {
-            String[] order = { "720", "540", "1080", "native" };
+            String[] order = { "720", "900", "1080", "native", "540" };
             String cur = prefs.getString(K_RES, "720");
             int i = 0;
             while (i < order.length && !order[i].equals(cur)) i++;
@@ -108,6 +108,7 @@ public class LauncherActivity extends Activity {
         picture.setText("Picture:  " + (prefs.getBoolean(K_FILL, false) ? "Stretch to 16:9" : "Original 4:3"));
         String res = prefs.getString(K_RES, "720");
         resolution.setText("Render resolution:  " + ("720".equals(res) ? "720p (recommended)"
+                : "900".equals(res) ? "900p (sharper, near 1080p; slower GPUs)"
                 : "540p".equals(res) || "540".equals(res) ? "540p (fastest, for slow TV boxes)"
                 : "native".equals(res) ? "TV's native (4K TVs: slow)" : "1080p (fast GPUs only)"));
         audio.setText("Sound:  " + (prefs.getBoolean(K_MUTE, false) ? "Off" : "On"));

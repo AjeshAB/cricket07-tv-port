@@ -37,6 +37,7 @@ void gpu_fps_tick(void);   /* render_wgpu.c: FPS overlay */
 #include <time.h>
 #include <sys/system_properties.h>
 static int g_prof = -1;
+static int g_powervr; /* vendor-specific experiments; Mali keeps its existing path */
 enum { P_SETUP, P_CONST, P_VERTS, P_IDX, P_DRAWEL, P_DRAWARR, P_TEX, P_CLEAR, P_TARGET, P_SWAP, P_BLIT, P_READ, P_N };
 static const char *P_NAME[P_N] = { "setup", "vsconst", "vtxcopy", "idxcopy", "drawElements", "drawArrays(cpu-vs)",
                                    "texupload", "clear", "target", "swap", "blit", "readback" };
@@ -72,8 +73,9 @@ char *ps_to_glsl(const uint32_t *code, uint32_t n, char *why, size_t why_n);
 "#version 300 es\n" \
 "precision highp float;\n" \
 "precision highp int;\n" \
-"struct U { mat4 mvp; vec4 vp; uvec4 flags; uvec4 st0; uvec4 st0b; uvec4 st1; uvec4 st1b;\n" \
-"           vec4 tfactor; vec4 misc; vec4 mat_diffuse; vec4 ambient; vec4 psc[8]; vec4 bem[4]; vec4 bel[4]; };\n" \
+"struct U { highp mat4 mvp; highp vec4 vp; highp uvec4 flags; highp uvec4 st0; highp uvec4 st0b; highp uvec4 st1;\n" \
+"           highp uvec4 st1b; highp vec4 tfactor; highp vec4 misc; highp vec4 mat_diffuse; highp vec4 ambient;\n" \
+"           highp vec4 psc[8]; highp vec4 bem[4]; highp vec4 bel[4]; };\n" \
 "uniform U u;\n"
 
 static const char *VS_SRC = GLSL_HEAD
@@ -109,9 +111,9 @@ static const char *VS_SRC = GLSL_HEAD
 
 static const char *FS_HEAD = GLSL_HEAD
 "uniform sampler2D tex0; uniform sampler2D tex1; uniform sampler2D tex2; uniform sampler2D tex3;\n"
-"in vec4 v_diffuse; in vec4 v_specular; in vec4 v_tc0; in vec4 v_tc1; in vec4 v_tc2; in vec4 v_tc3;\n"
+"in vec4 v_diffuse; in vec4 v_specular; in highp vec4 v_tc0; in highp vec4 v_tc1; in highp vec4 v_tc2; in highp vec4 v_tc3;\n"
 "out vec4 frag;\n"
-"struct VO { vec4 diffuse; vec4 specular; vec4 tc0; vec4 tc1; vec4 tc2; vec4 tc3; };\n"
+"struct VO { vec4 diffuse; vec4 specular; highp vec4 tc0; highp vec4 tc1; highp vec4 tc2; highp vec4 tc3; };\n"
 "VO vin() { return VO(v_diffuse, v_specular, v_tc0, v_tc1, v_tc2, v_tc3); }\n"
 "float saturate(float x) { return clamp(x, 0.0, 1.0); }\n"
 "vec3 saturate(vec3 x) { return clamp(x, vec3(0.0), vec3(1.0)); }\n"
@@ -237,6 +239,74 @@ static GLuint g_cur_vao = (GLuint)-1, g_cur_abuf = (GLuint)-1;
 static uint32_t g_vs_attr_on;   /* attributes enabled on g_vao_vs */
 #define VB_SIZE (16u * 88u * 8192u)   /* 11.5 MB, a whole number of vertices */
 
+/* Persistent stream rings (GL_EXT_buffer_storage). On the TCL's PowerVR driver every
+   glMapBufferRange/glUnmapBuffer pair and every orphaning glBufferData stalled the GL worker
+   (glUnmapBuffer ~9 s of a 20 s trace). Here each stream buffer is allocated once, mapped once
+   (persistent + coherent) and written in place; it is split into four segments, a fence is
+   placed when writing leaves a segment, and the writer waits for that fence only when it comes
+   round to the segment again. Never call glBufferData on these buffers (immutable storage).
+   debug.cricket07.persist: 1 = on, 0 = off, unset = on for PowerVR only (read at startup). */
+#ifndef GL_MAP_PERSISTENT_BIT_EXT
+#define GL_MAP_PERSISTENT_BIT_EXT 0x0040
+#define GL_MAP_COHERENT_BIT_EXT 0x0080
+#endif
+typedef void (*PFN_BufferStorageEXT)(GLenum, GLsizeiptr, const void *, GLbitfield);
+typedef struct {
+    GLuint buf;
+    uint8_t *map;
+    uint32_t size, pos, seg;
+    uint64_t lap;          /* times the ring wrapped: absolute position = lap * size + offset */
+    GLsync fence[4];
+} PRing;
+static int g_persist;
+static int g_discard_depth;
+static PRing g_pr_vs, g_pr_idx, g_pr_cv;   /* GPU-VS streams, indices, CPU-path CVerts */
+static uint32_t g_pr_waits;
+static double g_pr_wait_ms;
+#define PR_VS_SIZE (32u << 20)
+#define PR_IDX_SIZE (8u << 20)
+
+static void pr_step(PRing *r) {   /* leave the current segment, enter the next one */
+    if (r->fence[r->seg]) glDeleteSync(r->fence[r->seg]);
+    r->fence[r->seg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    r->seg = (r->seg + 1) & 3;
+    if (r->fence[r->seg]) {
+        GLenum st = glClientWaitSync(r->fence[r->seg], 0, 0);
+        if (st == GL_TIMEOUT_EXPIRED) {
+            double t0 = now_ms();
+            glClientWaitSync(r->fence[r->seg], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+            g_pr_waits++; g_pr_wait_ms += now_ms() - t0;
+        }
+        glDeleteSync(r->fence[r->seg]);
+        r->fence[r->seg] = 0;
+    }
+}
+
+/* Reserve `bytes` at a multiple of `align`; returns the offset, or UINT32_MAX if it can never fit. */
+static uint32_t pr_alloc(PRing *r, uint32_t bytes, uint32_t align) {
+    if (!bytes || bytes > r->size / 2) return UINT32_MAX;
+    uint32_t seg_size = r->size / 4;
+    uint32_t at = (r->pos + align - 1) / align * align;
+    if (at + bytes > r->size) {   /* wrap: step through the remaining segments to segment 0 */
+        do pr_step(r); while (r->seg != 0);
+        r->lap++;
+        at = 0;
+    }
+    uint32_t last = (at + bytes - 1) / seg_size;
+    while (r->seg != last) pr_step(r);
+    r->pos = at + bytes;
+    return at;
+}
+
+static int pr_init(PRing *r, GLenum target, GLuint buf, uint32_t size, PFN_BufferStorageEXT storage) {
+    memset(r, 0, sizeof *r);
+    r->buf = buf; r->size = size;
+    glBindBuffer(target, buf);
+    storage(target, size, NULL, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT);
+    r->map = glMapBufferRange(target, 0, size, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT);
+    return r->map != NULL && glGetError() == GL_NO_ERROR;
+}
+
 static GLuint g_white, g_black;
 static GLuint g_samp[1024];
 
@@ -289,6 +359,31 @@ static void check_gl(const char *where) {
 
 /* ------------------------------------------------------------------ programs */
 
+/* Fragment shaders at mediump: colour maths and ps.1.x registers (range +-8) fit FP16, which
+   PowerVR runs at twice the rate; texture coordinates and uniforms stay highp (tiled ground
+   textures use large coordinates). debug.cricket07.fsprec=highp|mediump; unset = mediump on
+   PowerVR only. Read once at startup (fs_head_init). */
+static const char *g_fs_head;
+static void fs_head_init(int powervr) {
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.cricket07.fsprec", v);
+    int mediump = v[0] ? !strcmp(v, "mediump") : powervr;
+    g_fs_head = FS_HEAD;
+    if (mediump) {
+        const char *hp = "precision highp float;";
+        const char *at = strstr(FS_HEAD, hp);
+        char *h = at ? malloc(strlen(FS_HEAD) + 8) : NULL;
+        if (h) {
+            size_t pre = (size_t)(at - FS_HEAD);
+            memcpy(h, FS_HEAD, pre);
+            strcpy(h + pre, "precision mediump float;");
+            strcat(h, at + strlen(hp));
+            g_fs_head = h;
+        }
+    }
+    fprintf(stderr, "[gles] fragment shaders: %s\n", g_fs_head != FS_HEAD ? "mediump (texcoords highp)" : "highp");
+}
+
 static GLuint compile(GLenum type, const char *a, const char *b) {
     GLuint s = glCreateShader(type);
     const char *src[2] = { a, b ? b : "" };
@@ -327,7 +422,7 @@ static const char *U_NAMES[14] = { "u.mvp", "u.vp", "u.flags", "u.st0", "u.st0b"
                                    "u.misc", "u.mat_diffuse", "u.ambient", "u.psc", "u.bem", "u.bel" };
 
 static int make_prog(GProg *g, const char *fs_body) {
-    GLuint fs = compile(GL_FRAGMENT_SHADER, FS_HEAD, fs_body);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, g_fs_head, fs_body);
     if (!fs) return 0;
     g->prog = link(g_vs, fs);
     glDeleteShader(fs);   /* stays alive while attached */
@@ -562,6 +657,15 @@ int gles_init(void) {
     rc_rung("wgpu-surface");
     fprintf(stderr, "[gles] OpenGL ES: %s / %s / %s\n", (const char *)glGetString(GL_RENDERER),
             (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+    g_powervr = strstr((const char *)glGetString(GL_RENDERER), "PowerVR") != NULL;
+    fs_head_init(g_powervr);
+    {   /* depth/stencil discard at present, see exec_present */
+        char v[PROP_VALUE_MAX] = "";
+        __system_property_get("debug.cricket07.discard", v);
+        g_discard_depth = v[0] ? v[0] == '1' : g_powervr;
+        fprintf(stderr, "[gles] back buffer depth/stencil: %s at present\n", g_discard_depth ? "discarded" : "kept");
+    }
+    fprintf(stderr, "[gles] upload path: %s\n", g_powervr ? "PowerVR (live experiments available)" : "standard mapped (unchanged)");
     rc_rung("wgpu-adapter");
 
     g_vs = compile(GL_VERTEX_SHADER, VS_SRC, NULL);
@@ -579,12 +683,23 @@ int gles_init(void) {
     glSamplerParameteri(g_blit_samp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glSamplerParameteri(g_blit_samp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+    /* persistent rings? (see PRing) */
+    PFN_BufferStorageEXT storage = NULL;
+    {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        char v[PROP_VALUE_MAX] = "";
+        __system_property_get("debug.cricket07.persist", v);
+        int want = v[0] ? v[0] == '1' : g_powervr;
+        if (want && ext && strstr(ext, "GL_EXT_buffer_storage"))
+            storage = (PFN_BufferStorageEXT)eglGetProcAddress("glBufferStorageEXT");
+    }
     /* one stream vertex buffer; draws start at whole vertices so the attribute layout never changes */
     glGenVertexArrays(1, &g_vao);
     glBindVertexArray(g_vao);
     glGenBuffers(1, &g_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    glBufferData(GL_ARRAY_BUFFER, VB_SIZE, NULL, GL_STREAM_DRAW);
+    if (storage) g_persist = pr_init(&g_pr_cv, GL_ARRAY_BUFFER, g_vbo, VB_SIZE, storage);
+    else glBufferData(GL_ARRAY_BUFFER, VB_SIZE, NULL, GL_STREAM_DRAW);
     const GLsizei st = (GLsizei)sizeof(CVert);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, st, (void *)0);
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, (void *)16);
@@ -600,11 +715,35 @@ int gles_init(void) {
     glGenVertexArrays(1, &g_vao_vs);
     glBindVertexArray(g_vao_vs);
     glGenBuffers(1, &g_vring);
-    glBindBuffer(GL_ARRAY_BUFFER, g_vring);
-    glBufferData(GL_ARRAY_BUFFER, VRING_SIZE, NULL, GL_STREAM_DRAW);
     glGenBuffers(1, &g_iring);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, IRING_SIZE, NULL, GL_STREAM_DRAW);
+    if (g_persist)   /* the index ring is bound while g_vao_vs is: it becomes that VAO's element buffer */
+        g_persist = pr_init(&g_pr_vs, GL_ARRAY_BUFFER, g_vring, PR_VS_SIZE, storage)
+                 && pr_init(&g_pr_idx, GL_ELEMENT_ARRAY_BUFFER, g_iring, PR_IDX_SIZE, storage);
+    if (storage && !g_persist) {   /* half set up: these names are unusable now, start again plainly */
+        fprintf(stderr, "[gles] persistent stream buffers failed (%#x); using mapped streams\n", glGetError());
+        GLuint old[3] = { g_vbo, g_vring, g_iring };
+        glBindVertexArray(g_vao);
+        glDeleteBuffers(3, old);
+        glGenBuffers(1, &g_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+        glBufferData(GL_ARRAY_BUFFER, VB_SIZE, NULL, GL_STREAM_DRAW);
+        const GLsizei st2 = (GLsizei)sizeof(CVert);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, st2, (void *)0);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st2, (void *)16);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, st2, (void *)20);
+        for (int i = 0; i < 4; i++) glVertexAttribPointer(3 + i, 4, GL_FLOAT, GL_FALSE, st2, (void *)(uintptr_t)(24 + 16 * i));
+        glBindVertexArray(g_vao_vs);
+        glGenBuffers(1, &g_vring);
+        glGenBuffers(1, &g_iring);
+    }
+    if (!g_persist) {
+        glBindBuffer(GL_ARRAY_BUFFER, g_vring);
+        glBufferData(GL_ARRAY_BUFFER, VRING_SIZE, NULL, GL_STREAM_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, IRING_SIZE, NULL, GL_STREAM_DRAW);
+    }
+    fprintf(stderr, "[gles] stream buffers: %s\n", g_persist ? "persistent (GL_EXT_buffer_storage, fenced rings)"
+                                                            : "mapped per draw");
     glBindVertexArray(g_vao);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
     g_cur_vao = g_vao; g_cur_abuf = g_vbo;
@@ -715,18 +854,60 @@ double gles_gpu_ms_take(void) {   /* -1: not measurable */
     return ms;
 }
 
+static int g_bilinear_mips = -1;   /* see sampler_for */
+static void bilinear_mips_poll(void);
 static void begin_frame(void) {
     if (g_frame_open) return;
+    {
+        static double last_mip;
+        double now = now_ms();
+        if (g_bilinear_mips < 0 || now - last_mip > 2000) { bilinear_mips_poll(); last_mip = now; }
+    }
+    if (g_powervr) {
+        static double last;
+        double now = now_ms();
+        if (now - last > 2000) {
+            char v[PROP_VALUE_MAX] = "";
+            __system_property_get("debug.cricket07.height", v);
+            int cap = atoi(v);
+            if (cap != 540 && cap != 720 && cap != 900 && cap != 1080) {
+                const char *e = getenv("RC_RENDER_HEIGHT"); cap = e ? atoi(e) : 0;
+            }
+            if (cap != g_render_cap) { g_render_cap = cap; configure(); }
+            last = now;
+        }
+    }
     int w,h; android_drawable_size(&w,&h);
     if (w != g_win_w || h != g_win_h || g_fill_applied != __atomic_load_n(&g_fill_screen,__ATOMIC_RELAXED)) configure();
     g_frame_open = 1;
     timer_begin();
 }
 
+/* Trilinear (LINEAR_MIPMAP_LINEAR) reads two mip levels per lookup. On a bandwidth-bound GPU at
+   1080p, bilinear from the nearest level halves the texel traffic for a faint seam where levels
+   meet. debug.cricket07.trilinear=0 downgrades; default keeps trilinear (the TCL at 1080p is
+   bound by pixels written, not texels read: no measurable gain).
+   Re-read every 2 s (begin_frame), so it can be compared live. */
+static void samplers_reset(void) {
+    for (int i = 0; i < 1024; i++) if (g_samp[i]) { glDeleteSamplers(1, &g_samp[i]); g_samp[i] = 0; }
+    for (int i = 0; i < 4; i++) g_unit_samp[i] = (GLuint)-1;
+}
+static void bilinear_mips_poll(void) {
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.cricket07.trilinear", v);
+    int want = v[0] == '0';   /* measured on the TCL at 1080p: no gain, so off unless asked */
+    if (want != g_bilinear_mips) {
+        if (g_bilinear_mips >= 0) samplers_reset();
+        g_bilinear_mips = want;
+        fprintf(stderr, "[gles] mipmapped textures: %s\n", want ? "bilinear, nearest level" : "trilinear (as the game asks)");
+    }
+}
+
 static GLuint sampler_for(uint32_t key) {
     key &= 1023;
     if (g_samp[key]) return g_samp[key];
     uint32_t mag = key & 1, min = (key >> 1) & 1, mip = (key >> 2) & 3, au = (key >> 4) & 7, av = (key >> 7) & 7;
+    if (mip == 2 && g_bilinear_mips > 0) mip = 1;
     GLuint s;
     glGenSamplers(1, &s);
     GLenum mf = !mip ? (min ? GL_LINEAR : GL_NEAREST)
@@ -887,6 +1068,13 @@ static void drew(void) {
 
 /* copy `bytes` into a stream buffer ring at an aligned position; returns the offset */
 static uint32_t ring_put(GLenum target, GLuint buf, uint32_t *pos, uint32_t size, const void *data, uint32_t bytes) {
+    if (g_persist) {
+        PRing *r = buf == g_iring ? &g_pr_idx : &g_pr_vs;
+        uint32_t off = pr_alloc(r, bytes, 16);
+        if (off == UINT32_MAX) return UINT32_MAX;
+        memcpy(r->map + off, data, bytes);
+        return off;
+    }
     uint32_t at = (*pos + 15u) & ~15u;
     if (at + bytes > size) {   /* wrap: orphan the storage, draws in flight keep the old one */
         glBufferData(target, size, NULL, GL_STREAM_DRAW);
@@ -908,7 +1096,19 @@ static void exec_draw(const CmdDraw *c) {
     PE(P_SETUP);
     bind_vao(g_vao);
     bind_abuf(g_vbo);
-    if (g_vpos + bytes > VB_SIZE) {   /* wrap: orphan the buffer, the driver keeps the old one for draws in flight */
+    static int small_storage;
+    if (g_persist) {
+        uint32_t off = pr_alloc(&g_pr_cv, bytes, (uint32_t)sizeof(CVert));
+        if (off == UINT32_MAX) return;
+        memcpy(g_pr_cv.map + off, c + 1, bytes);
+        g_vpos = off;
+    } else if (g_powervr && (glmode() & 16)) {
+        small_storage = 1;
+        glBufferData(GL_ARRAY_BUFFER, bytes, c + 1, GL_STREAM_DRAW);
+        g_vpos = 0;
+    } else {
+    if (small_storage || g_vpos + bytes > VB_SIZE) {
+        small_storage = 0;   /* wrap: orphan the buffer, the driver keeps the old one for draws in flight */
         glBufferData(GL_ARRAY_BUFFER, VB_SIZE, NULL, GL_STREAM_DRAW);
         g_vpos = 0;
     }
@@ -916,6 +1116,7 @@ static void exec_draw(const CmdDraw *c) {
                                  GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
     if (dst) { memcpy(dst, c + 1, bytes); glUnmapBuffer(GL_ARRAY_BUFFER); }
     else glBufferSubData(GL_ARRAY_BUFFER, g_vpos, bytes, c + 1);
+    }
     glDrawArrays(TOPO[c->key.topo < 6 ? c->key.topo : 4], (GLint)(g_vpos / sizeof(CVert)), (GLsizei)n);
     g_vpos += bytes;
     PE(P_DRAWARR);
@@ -967,7 +1168,7 @@ static VsProg *vs_program(uint32_t vs, uint32_t ps_handle, int ps_ok) {
         Shader *psh = shader_get(key_ps);
         if (psh) fs_body = ps_to_glsl(psh->code, psh->code_len, why, sizeof why);
     }
-    GLuint fsh = compile(GL_FRAGMENT_SHADER, FS_HEAD, fs_body ? fs_body : FS_FF);
+    GLuint fsh = compile(GL_FRAGMENT_SHADER, g_fs_head, fs_body ? fs_body : FS_FF);
     free(fs_body);
     if (vsh && fsh) e->g.prog = link(vsh, fsh);
     if (vsh) glDeleteShader(vsh);
@@ -1013,13 +1214,18 @@ typedef struct GBuffer {
     struct GBuffer *next;
     uint32_t id, version, size, frame;
     GLuint name;
+    uint32_t seen_version, seen_size, change_frame, streak;   /* new versions in back-to-back frames */
+    uint32_t ring_version, ring_off; /* with persistent rings: this version's copy in the ring */
+    uint64_t ring_abs;
+    int in_ring;
 } GBuffer;
 static GBuffer *g_buffers[1024];
 static uint32_t g_buffer_frame;
 static size_t g_buffer_bytes, g_buffer_uploaded;
 static uint32_t g_buffer_hits, g_buffer_misses;
 static GLuint retained_buffer(GLenum target, uint32_t id, uint32_t version,
-                              uint32_t size, uint64_t ptr) {
+                              uint32_t size, uint64_t ptr, uint32_t *base) {
+    *base = 0;
     if (!id || !size || !ptr) return 0;
     GBuffer **head = &g_buffers[id % 1024], *b = *head;
     while (b && b->id != id) b = b->next;
@@ -1029,16 +1235,49 @@ static GLuint retained_buffer(GLenum target, uint32_t id, uint32_t version,
         b->id = id; b->next = *head; *head = b;
         glGenBuffers(1, &b->name);
     }
+    /* version/size describe the buffer's own GL storage; seen_* what the game last drew with */
+    if (b->seen_version != version || b->seen_size != size) {
+        b->streak = b->seen_size && b->change_frame + 2 >= g_buffer_frame ? b->streak + 1 : 0;
+        b->change_frame = g_buffer_frame;
+        b->seen_version = version; b->seen_size = size;
+    }
+    /* Buffers the game rewrites frame after frame: copy each version once into the persistent ring
+       instead of reallocating and mapping a buffer of their own. */
+    if (g_persist && b->streak >= 2) {
+        PRing *r = target == GL_ELEMENT_ARRAY_BUFFER ? &g_pr_idx : &g_pr_vs;
+        uint64_t now = r->lap * r->size + r->pos;
+        if (!b->in_ring || b->ring_version != version || now - b->ring_abs > r->size / 2) {
+            uint32_t off = pr_alloc(r, size, 16);
+            if (off != UINT32_MAX) {
+                memcpy(r->map + off, (const void *)(uintptr_t)ptr, size);
+                b->ring_off = off; b->ring_version = version; b->in_ring = 1;
+                b->ring_abs = r->lap * r->size + off;
+                g_buffer_uploaded += size; g_buffer_misses++;
+            } else b->in_ring = 0;
+        } else g_buffer_hits++;
+        if (b->in_ring) {
+            b->frame = g_buffer_frame;   /* own storage untouched: still holds b->version */
+            if (target == GL_ARRAY_BUFFER) bind_abuf(r->buf);
+            else glBindBuffer(target, r->buf);
+            *base = b->ring_off;
+            return r->buf;
+        }
+    }
+    b->in_ring = 0;
     if (target == GL_ARRAY_BUFFER) bind_abuf(b->name);
     else glBindBuffer(target, b->name);
     if (b->size != size || b->version != version) {
         /* Orphan first so pending draws keep the old contents. No SubData. */
+        if (g_powervr && (glmode() & 8)) {
+            glBufferData(target, size, (const void *)(uintptr_t)ptr, GL_STREAM_DRAW);
+        } else {
         glBufferData(target, size, NULL, GL_STATIC_DRAW);
-        void *dst = glMapBufferRange(target, 0, size, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+        void *dst = glMapBufferRange(target, 0, size, GL_MAP_WRITE_BIT | ((g_powervr && (glmode() & 64)) ? GL_MAP_UNSYNCHRONIZED_BIT : GL_MAP_INVALIDATE_BUFFER_BIT));
         if (dst) {
             memcpy(dst, (const void *)(uintptr_t)ptr, size);
             if (!glUnmapBuffer(target)) glBufferData(target, size, (const void *)(uintptr_t)ptr, GL_STATIC_DRAW);
         } else glBufferData(target, size, (const void *)(uintptr_t)ptr, GL_STATIC_DRAW);
+        }
         GLenum error=glGetError();
         if(error!=GL_NO_ERROR) {
             fprintf(stderr,"[gles] retained buffer upload failed: %#x; retrying next draw\n",error);
@@ -1069,9 +1308,10 @@ static void retained_end_frame(void) {
         }
     }
     if (++g_buffer_frame % 120 == 0) {
-        fprintf(stderr, "[geometry] retained %.2f MB, uploads %.2f MB / 120 frames, hits %u misses %u, mode %d\n",
-                g_buffer_bytes / 1048576., g_buffer_uploaded / 1048576., g_buffer_hits, g_buffer_misses, glmode());
-        g_buffer_uploaded = 0; g_buffer_hits = g_buffer_misses = 0;
+        fprintf(stderr, "[geometry] retained %.2f MB, uploads %.2f MB / 120 frames, hits %u misses %u, mode %d, ring waits %u (%.1f ms)\n",
+                g_buffer_bytes / 1048576., g_buffer_uploaded / 1048576., g_buffer_hits, g_buffer_misses, glmode(),
+                g_pr_waits, g_pr_wait_ms);
+        g_buffer_uploaded = 0; g_buffer_hits = g_buffer_misses = 0; g_pr_waits = 0; g_pr_wait_ms = 0;
     }
 }
 
@@ -1102,10 +1342,11 @@ static void exec_draw_vs(const CmdDrawVs *c) {
         uint32_t stride = c->stream_stride[stream];
         if (!(have_stream & (1u << stream))) {
             if (c->native_prim) {
+                uint32_t base;
                 stream_buf[stream] = retained_buffer(GL_ARRAY_BUFFER, c->stream_id[stream],
-                    c->stream_version[stream], c->stream_size[stream], c->stream_ptr[stream]);
+                    c->stream_version[stream], c->stream_size[stream], c->stream_ptr[stream], &base);
                 if (!stream_buf[stream]) return;
-                stream_off[stream] = c->base_vertex * stride;
+                stream_off[stream] = base + c->base_vertex * stride;
             } else {
             bind_abuf(g_vring);
             stream_buf[stream] = g_vring;
@@ -1113,6 +1354,7 @@ static void exec_draw_vs(const CmdDrawVs *c) {
             uint64_t bytes = (uint64_t)range * stride;
             if (bytes > VRING_SIZE) return;
             stream_off[stream] = ring_put(GL_ARRAY_BUFFER, g_vring, &g_vrpos, VRING_SIZE, src, (uint32_t)bytes);
+            if (stream_off[stream] == UINT32_MAX) return;
             }
             have_stream |= 1u << stream;
         }
@@ -1135,10 +1377,11 @@ static void exec_draw_vs(const CmdDrawVs *c) {
     GLenum it;
     uint32_t ioff;
     if (c->native_prim) {
+        uint32_t base;
         if (!retained_buffer(GL_ELEMENT_ARRAY_BUFFER, c->index_id, c->index_version,
-                             c->index_size, c->index_ptr)) return;
+                             c->index_size, c->index_ptr, &base)) return;
         it = c->index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-        ioff = c->start_index * (c->index32 ? 4 : 2);
+        ioff = base + c->start_index * (c->index32 ? 4 : 2);
     } else {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring);
     if (range <= 65536) {
@@ -1146,10 +1389,12 @@ static void exec_draw_vs(const CmdDrawVs *c) {
         for (uint32_t i = 0; i < c->nidx; i++) tmp[i] = (uint16_t)ix[i];
         ioff = ring_put(GL_ELEMENT_ARRAY_BUFFER, g_iring, &g_irpos, IRING_SIZE, tmp, c->nidx * 2);
         free(tmp);
+        if (ioff == UINT32_MAX) return;
         it = GL_UNSIGNED_SHORT;
     } else {
         if ((uint64_t)c->nidx * 4 > IRING_SIZE) return;
         ioff = ring_put(GL_ELEMENT_ARRAY_BUFFER, g_iring, &g_irpos, IRING_SIZE, ix, c->nidx * 4);
+        if (ioff == UINT32_MAX) return;
         it = GL_UNSIGNED_INT;
     }
     }
@@ -1257,6 +1502,14 @@ static void exec_present(const CmdPresent *c) {
     g_frame_drawn = 0;
     timer_end();
 
+    /* Tile-based GPUs write the depth/stencil tiles back to memory when the pass ends (8 MB a
+       frame at 1080p) and read them in again on the next bind. The game clears depth at the start
+       of a frame, so nothing needs them after present: tell the driver. */
+    if (g_discard_depth) {
+        static const GLenum ds[1] = { GL_DEPTH_STENCIL_ATTACHMENT };
+        bind_fbo(g_bb_fbo);
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, ds);
+    }
     pthread_mutex_lock(&g_life_lock);
     park_while_background();
     if (g_esurf != EGL_NO_SURFACE) {
@@ -1284,8 +1537,9 @@ static void exec_present(const CmdPresent *c) {
         g_unit_samp[0] = g_blit_samp;
         bind_vao(g_blit_vao);
         PB;
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDrawArrays(GL_TRIANGLES, 0, 3);   /* skipping it saved nothing measurable on the TCL at 1080p */
         PE(P_BLIT);
+        if (g_powervr) eglSwapInterval(g_dpy, (glmode() & 32) ? 0 : 1);
         int swap_ok = eglSwapBuffers(g_dpy, g_esurf);
         PE(P_SWAP);
         if (!swap_ok) {
@@ -1321,7 +1575,7 @@ static void exec_present(const CmdPresent *c) {
 /* ------------------------------------------------------------------ entry */
 
 void gles_exec(const CmdHdr *h) {
-    if (g_prof < 0) {   /* RC_GL_PROF=1, or on a device: adb shell setprop debug.cricket07.glprof 1 */
+    if (g_prof < 0 || h->type == CMD_PRESENT) {   /* Live toggle at frame boundaries. */
         char v[PROP_VALUE_MAX] = "";
         __system_property_get("debug.cricket07.glprof", v);
         g_prof = getenv("RC_GL_PROF") ? atoi(getenv("RC_GL_PROF")) : atoi(v);

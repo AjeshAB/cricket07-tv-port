@@ -672,6 +672,9 @@ typedef struct { GuestThread *t; uint32_t start, param; Sync *sync; int suspende
 static int thread_resumed(void *p) { return !((ThreadStart *)p)->suspended; }
 
 static void *thread_main(void *arg) {
+#ifdef __ANDROID__
+    { extern void android_unpin_cores(void); android_unpin_cores(); }   /* not the game thread's big-core mask */
+#endif
     ThreadStart *ts = arg;
     t_self = ts->t;
     CPU *c = &ts->t->cpu;

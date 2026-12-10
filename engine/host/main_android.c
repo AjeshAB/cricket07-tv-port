@@ -8,12 +8,14 @@
  *
  * Everything else — the window, the renderer, audio, input — is the same code the desktop build
  * runs; see host/window_android.c for the ANativeWindow the Vulkan surface is made from. */
+#define _GNU_SOURCE   /* cpu_set_t, sched_setaffinity */
 #include "win32.h"
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_main.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <sched.h>
 #include <sys/system_properties.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -22,6 +24,57 @@
 #include <unistd.h>
 
 int rc_boot(const char *game);   /* host/main.c */
+
+/* big.LITTLE TV chips (e.g. a TCL's Realtek RTD6748: 2 x A75 + 2 x A55, capacity 1024 vs 472)
+ * let the scheduler park the game thread and the GL worker on the little cores, where measured
+ * they spent most of their time. Each of the two calls this from its own thread to restrict
+ * itself to the highest-capacity cores. Symmetric CPUs (a JioSTB's 4 x A55) are left alone.
+ * adb shell setprop debug.cricket07.bigcores 0 turns it off (read at thread start). */
+/* Threads the game thread starts inherit its big-core mask; they call this to get every core back. */
+void android_unpin_cores(void) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n = (int)sysconf(_SC_NPROCESSORS_CONF);
+    for (int i = 0; i < n && i < CPU_SETSIZE; i++) CPU_SET(i, &set);
+    sched_setaffinity(0, sizeof set, &set);
+}
+
+void android_pin_big_cores(const char *who) {
+    char v[92] = "";
+    __system_property_get("debug.cricket07.bigcores", v);
+    if (v[0] == '0') return;
+    long cap[32];
+    int n = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (n > 32) n = 32;
+    long hi = 0, lo = -1;
+    for (int i = 0; i < n; i++) {
+        char path[96];
+        cap[i] = 0;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+        FILE *f = fopen(path, "r");
+        if (!f) {
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+            f = fopen(path, "r");
+        }
+        if (f) { if (fscanf(f, "%ld", &cap[i]) != 1) cap[i] = 0; fclose(f); }
+        if (cap[i] > hi) hi = cap[i];
+        if (cap[i] > 0 && (lo < 0 || cap[i] < lo)) lo = cap[i];
+    }
+    if (hi <= 0 || lo == hi) return;   /* symmetric, or unknown */
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    char list[64] = "";
+    for (int i = 0; i < n; i++)
+        if (cap[i] == hi) {
+            CPU_SET(i, &set);
+            size_t l = strlen(list);
+            snprintf(list + l, sizeof list - l, "%s%d", l ? "," : "", i);
+        }
+    if (sched_setaffinity(0, sizeof set, &set) == 0)
+        fprintf(stderr, "[cpu] %s thread on big cores %s (capacity %ld vs %ld)\n", who, list, hi, lo);
+    else
+        fprintf(stderr, "[cpu] %s thread: sched_setaffinity failed\n", who);
+}
 
 #ifdef RC_GAME_DYNAMIC
 /* The translated game code (engine/out_all, made from the player's own Cricket07.exe) is not part of

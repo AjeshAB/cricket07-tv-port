@@ -22,14 +22,20 @@ No game files are included. You need your own copy of Cricket 07.
 
 ## Tested on
 
-| | |
-|---|---|
-| Device | JioSTB JMSD200A (Amlogic), Android 11, 2 GB RAM |
-| CPU / ABI | 4 × Cortex-A55 at 2.0 GHz, 32-bit userspace (`armeabi-v7a`) |
-| GPU | Mali-G31, OpenGL ES 3.2 |
-| Display | 1080p TV, game rendered at 720p |
-| Controller | Microsoft Xbox 360 controller (USB) |
-| In a match | about 30 fps (28–39), up from 4–10 fps before this work |
+| | JioSTB | TCL Smart TV |
+|---|---|---|
+| Device | JMSD200A (Amlogic), Android 11, 2 GB RAM | G10 (Realtek RTD6748), Android 14, 1.9 GB RAM |
+| CPU / ABI | 4 × Cortex-A55 at 2.0 GHz, 32-bit userspace (`armeabi-v7a`) | 2 × Cortex-A75 at 1.32 GHz + 2 × Cortex-A55 at 1.17 GHz, 32-bit userspace (`armeabi-v7a`) |
+| GPU | Mali-G31, OpenGL ES 3.2 | PowerVR, OpenGL ES 3.2 (`GL_EXT_buffer_storage`) |
+| Display | 1080p TV, game rendered at 720p | 4K panel with a 1080p UI, game rendered at 720p, 900p or 1080p |
+| Controller | Microsoft Xbox 360 controller (USB) | Android phone through the Google TV remote app (D-pad and A/B/X/Y, no sticks) |
+| In a match | about 30 fps (28–39), up from 4–10 fps | 720p: 26–34 fps, up from 19–29; 1080p: about 13–25 fps (GPU-bound) |
+
+The TCL needed its own fixes: 64 KiB of padding below the 32-bit guest memory window (it crashed
+at startup without it), persistent fenced vertex buffers through `GL_EXT_buffer_storage` (its
+PowerVR driver stalled on every buffer unmap), half-precision pixel shaders, depth discard at
+present, and pinning the game and GL threads to the big cores. These switch on by GPU and CPU
+type, so the JioSTB keeps its Mali path. Measurements are in `android-tv/performance/`.
 
 ## Build and install
 

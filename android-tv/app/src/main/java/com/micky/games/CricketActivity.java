@@ -59,7 +59,7 @@ public class CricketActivity extends SDLActivity {
         if (p.getBoolean(LauncherActivity.K_FPS, true)) a.add("--fps");
         a.add("--renderer=" + ("vulkan".equals(p.getString(LauncherActivity.K_RENDERER, "gles")) ? "vulkan" : "gles"));
         String res = p.getString(LauncherActivity.K_RES, "720");
-        if (!"native".equals(res)) a.add("--render-height=" + ("540".equals(res) ? 540 : "1080".equals(res) ? 1080 : 720));
+        if (!"native".equals(res)) a.add("--render-height=" + ("540".equals(res) ? 540 : "900".equals(res) ? 900 : "1080".equals(res) ? 1080 : 720));
         return a.toArray(new String[0]);
     }
 

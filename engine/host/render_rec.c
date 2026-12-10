@@ -85,6 +85,16 @@ static void *cmd_alloc(uint32_t type, size_t size) {
    before the game resumes; chunks own those snapshots until execution finishes.
    Bounded outstanding bytes/chunks/frames provide backpressure, including when
    Android parks the worker at present. READBACK flushes and waits as before. */
+/* Opt-in wall-time counters; queue state and counters share g_queue_lock. */
+#include <time.h>
+static double queue_ms(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+static int g_queue_prof;
+static double g_queue_wait_ms, g_worker_idle_ms;
+static unsigned g_queue_waits, g_queue_peak_frames, g_queue_peak_chunks;
+static size_t g_queue_peak_bytes;
 typedef struct Snapshot {
     struct Snapshot *next;
     uint32_t id, version, size;
@@ -111,12 +121,19 @@ long g_render_game_tid;
 static void *render_worker(void *unused) {
     (void)unused;
     pthread_setname_np(pthread_self(), "CricketGL");
+#ifdef __ANDROID__
+    { extern void android_pin_big_cores(const char *); android_pin_big_cores("GL worker"); }
+#endif
     int ok = gpu_init_native();
     pthread_mutex_lock(&g_queue_lock);
     g_worker_ok = ok; g_worker_ready = 1;
     pthread_cond_broadcast(&g_queue_cond);
     for (;;) {
-        while (!g_queue_head) pthread_cond_wait(&g_queue_cond, &g_queue_lock);
+        while (!g_queue_head) {
+            double start = g_queue_prof ? queue_ms() : 0;
+            pthread_cond_wait(&g_queue_cond, &g_queue_lock);
+            if (start) g_worker_idle_ms += queue_ms() - start;
+        }
         RenderChunk *q = g_queue_head;
         g_queue_head = q->next;
         if (!g_queue_head) g_queue_tail = NULL;
@@ -184,11 +201,35 @@ static void queue_flush(int frame) {
     q->commands=g_cb;q->len=g_cb_len;q->bytes=g_cb_cap+g_snapshot_bytes;
     q->snapshots=g_snapshots;q->frame=frame;
     pthread_mutex_lock(&g_queue_lock);
+    if (frame) {
+        char v[PROP_VALUE_MAX] = "";
+        __system_property_get("debug.cricket07.waitprof", v);
+        g_queue_prof = atoi(v);
+    }
+    double wait_start = g_queue_prof ? queue_ms() : 0;
+    int blocked = 0;
     while(g_queue_chunks && (g_queue_bytes+q->bytes>(32u<<20) || g_queue_chunks>=8 ||
                              (frame && g_queue_frames>=2)))
+    {
+        blocked = 1;
         pthread_cond_wait(&g_queue_cond,&g_queue_lock);
+    }
+    if (wait_start && blocked) { g_queue_waits++; g_queue_wait_ms += queue_ms() - wait_start; }
     if(g_queue_tail) g_queue_tail->next=q; else g_queue_head=q;
     g_queue_tail=q;g_queue_bytes+=q->bytes;g_queue_chunks++;g_queue_frames+=frame;
+    if (g_queue_prof) {
+        static unsigned frames;
+        if (g_queue_frames > g_queue_peak_frames) g_queue_peak_frames = g_queue_frames;
+        if (g_queue_chunks > g_queue_peak_chunks) g_queue_peak_chunks = g_queue_chunks;
+        if (g_queue_bytes > g_queue_peak_bytes) g_queue_peak_bytes = g_queue_bytes;
+        if (frame && ++frames == 120) {
+            fprintf(stderr, "[waitprof] 120 frames: queue waits %u %.2f ms/frame, worker idle %.2f ms/frame, peak %u frames %u chunks %.2f MiB\n",
+                g_queue_waits, g_queue_wait_ms / 120, g_worker_idle_ms / 120,
+                g_queue_peak_frames, g_queue_peak_chunks, g_queue_peak_bytes / 1048576.);
+            frames = 0; g_queue_waits = g_queue_peak_frames = g_queue_peak_chunks = 0;
+            g_queue_peak_bytes = 0; g_queue_wait_ms = g_worker_idle_ms = 0;
+        }
+    }
     pthread_cond_broadcast(&g_queue_cond);
     pthread_mutex_unlock(&g_queue_lock);
     g_cb=NULL;g_cb_len=g_cb_cap=0;g_snapshots=NULL;g_snapshot_bytes=0;g_snapshot_end=0;

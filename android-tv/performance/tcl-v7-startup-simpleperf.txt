@@ -1,0 +1,70 @@
+Cmdline: /system/bin/simpleperf record --app com.cricket07.tvport --add-meta-info app_type=profileable --in-app --tracepoint-events /data/local/tmp/tracepoint_events --out-fd 3 --stop-signal-fd 4 -e cpu-clock -f 1000 --duration 25
+Arch: arm64
+Event: cpu-clock (type 1, config 0)
+Samples: 8251
+Event count: 8251000000
+
+Overhead  Sample  Command                    Symbol
+4.08%     337     Thread-2                   call_indirect
+2.93%     242     Thread-2                   f_006ec950
+2.62%     216     Thread-2                   f_006ec380
+2.57%     212     Thread-2                   f_006ec410
+2.29%     189     SDLThread                  call_indirect
+1.93%     159     SDLThread                  __emutls_get_address
+1.90%     157     Thread-2                   f_006ec900
+1.88%     155     Thread-2                   f_006ec8c0
+1.87%     154     Thread-2                   f_0069e930
+1.84%     152     Thread-2                   f_0064b730
+1.66%     137     Thread-2                   @plt
+1.60%     132     SDLThread                  pthread_getspecific
+1.59%     131     Thread-2                   f_006ecd60
+1.51%     125     SDLThread                  f_007512c6
+1.43%     118     Thread-2                   f_006ec8e0
+1.38%     114     SDLThread                  f_00645990
+1.30%     107     Thread-2                   __emutls_get_address
+1.27%     105     Thread-2                   f_004010c0
+1.24%     102     Thread-2                   f_006a4bb0
+1.15%     95      SDLThread                  f_0074ae25
+1.13%     93      SDLThread                  f_0074aeed
+1.13%     93      Thread-2                   f_0064aec0
+1.10%     91      SDLThread                  @plt
+1.04%     86      Thread-2                   f_006ec750
+0.96%     79      Thread-2                   f_006177d0
+0.88%     73      SDLThread                  [kernel.kallsyms][+ffffffc009938a3c]
+0.80%     66      Thread-2                   f_006ac2a0
+0.65%     54      Thread-2                   f_0061ba70
+0.57%     47      Thread-2                   texture_to_rgba8
+0.55%     45      Thread-2                   f_006a9cb0
+0.53%     44      SDLThread                  f_00645750
+0.52%     43      Thread-2                   f_006a5080
+0.52%     43      Thread-2                   f_006a5e60
+0.50%     41      Thread-2                   f_00618b70
+0.50%     41      Thread-2                   pthread_getspecific
+0.47%     39      Thread-2                   f_0064b150
+0.47%     39      Thread-2                   f_0064bea0
+0.46%     38      Thread-2                   f_007512c6
+0.45%     37      AudioTrack                 [kernel.kallsyms][+ffffffc009938a3c]
+0.44%     36      SDLThread                  [kernel.kallsyms][+ffffffc0082322e4]
+0.44%     36      SDLThread                  __vdso_clock_gettime
+0.40%     33      Thread-2                   __memcpy_a7
+0.39%     32      Thread-2                   f_0064bae0
+0.38%     31      Thread-2                   f_00403990
+0.38%     31      Thread-4                   __memcpy_a7
+0.35%     29      Thread-2                   [kernel.kallsyms][+ffffffc009938a3c]
+0.35%     29      Thread-2                   f_00403980
+0.34%     28      SDLAudioP2                 [kernel.kallsyms][+ffffffc009938a3c]
+0.33%     27      Thread-2                   f_0074c000
+0.32%     26      SDLThread                  libcricket.so[+21171c]
+0.32%     26      Thread-2                   f_004d8f10
+0.29%     24      Thread-2                   f_00652a00
+0.27%     22      Thread-4                   scudo::Allocator<scudo::AndroidConfig, &(scudo_malloc_postinit)>::allocate(unsigned int, scudo::Chunk::Origin, unsigned int, bool)
+0.25%     21      Thread-2                   f_0057b8d0
+0.23%     19      SDLThread                  [kernel.kallsyms][+ffffffc0081ba3cc]
+0.23%     19      SDLThread                  nanosleep
+0.23%     19      Thread-2                   f_0057bf60
+0.23%     19      Thread-2                   f_006ec730
+0.22%     18      Thread-2                   f_00412a00
+0.22%     18      Thread-2                   f_0064c750
+0.22%     18      Thread-4                   inflate_fast
+0.21%     17      SDLThread                  libcricket.so[+21029a]
+0.21%     17      Thread-2                   f_0064b850

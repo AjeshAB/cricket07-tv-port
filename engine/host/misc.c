@@ -126,6 +126,9 @@ static uint64_t timers_next_due_us(void) {
 }
 
 static void *timer_main(void *arg) {
+#ifdef __ANDROID__
+    { extern void android_unpin_cores(void); android_unpin_cores(); }   /* not the game thread's big-core mask */
+#endif
     (void)arg;
     sched_enter(g_timer_sched);
     GuestThread *t = guest_thread_new();

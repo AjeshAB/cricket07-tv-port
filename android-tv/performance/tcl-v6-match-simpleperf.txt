@@ -1,0 +1,70 @@
+Cmdline: /system/bin/simpleperf record --app com.cricket07.tvport --add-meta-info app_type=profileable --in-app --tracepoint-events /data/local/tmp/tracepoint_events --out-fd 3 --stop-signal-fd 4 -e cpu-clock -f 2000 --duration 10
+Arch: arm64
+Event: cpu-clock (type 1, config 0)
+Samples: 18089
+Event count: 9044500000
+
+Overhead  Sample  Command                    Symbol
+5.60%     1013    Thread-4                   __memcpy_a7
+3.48%     630     Thread-2                   __memcpy_a7
+3.18%     576     Thread-2                   f_0061f5b0
+2.61%     473     Thread-2                   f_0064ca00
+1.76%     319     Thread-2                   f_0069e930
+1.33%     240     Thread-2                   call_indirect
+1.21%     219     Thread-4                   memcmp
+1.08%     196     Thread-2                   @plt
+1.08%     196     Thread-4                   [kernel.kallsyms][+ffffffc009938a3c]
+0.95%     171     Thread-2                   libcricket.so[+21d3c4]
+0.87%     157     Thread-2                   f_0066864b
+0.82%     149     Thread-2                   f_006a9cb0
+0.76%     138     Thread-4                   @plt
+0.76%     138     Thread-4                   gles_exec
+0.66%     119     Thread-2                   [kernel.kallsyms][+ffffffc009938a3c]
+0.65%     118     Thread-4                   pthread_mutex_unlock
+0.55%     100     Thread-4                   scudo::Allocator<scudo::AndroidConfig, &(scudo_malloc_postinit)>::allocate(unsigned int, scudo::Chunk::Origin, unsigned int, bool)
+0.51%     93      Thread-2                   f_006a4bb0
+0.45%     82      Thread-2                   __emutls_get_address
+0.45%     82      Thread-2                   f_006a5080
+0.44%     80      Thread-4                   __vfprintf
+0.43%     77      Thread-2                   f_006ac2a0
+0.40%     73      Thread-2                   f_0064ca7c
+0.40%     73      Thread-4                   scudo::Chunk::loadHeader(unsigned int, void const*, scudo::Chunk::UnpackedHeader*)
+0.35%     63      Thread-4                   pthread_mutex_lock
+0.33%     59      SDLThread                  [kernel.kallsyms][+ffffffc0082322e4]
+0.33%     59      Thread-2                   f_0061d170
+0.32%     57      Thread-2                   com_data
+0.32%     57      Thread-2                   f_0061d000
+0.32%     57      Thread-2                   f_006aac00
+0.31%     56      Thread-2                   f_005dd3a0
+0.31%     56      Thread-2                   f_0060a1f0
+0.29%     53      Thread-2                   f_0065450c
+0.28%     51      Thread-2                   f_00617f90
+0.28%     50      Thread-4                   [kernel.kallsyms][+ffffffc0081ba3cc]
+0.27%     48      Thread-4                   scudo::HybridMutex::unlock()
+0.26%     47      AudioTrack                 [kernel.kallsyms][+ffffffc009938a3c]
+0.24%     44      Thread-2                   f_0061e3f0
+0.24%     44      Thread-4                   glUniform4fv
+0.23%     41      SDLThread                  __vdso_clock_gettime
+0.21%     38      Thread-4                   scudo::Allocator<scudo::AndroidConfig, &(scudo_malloc_postinit)>::quarantineOrDeallocateChunk(scudo::Options, void*, scudo::Chunk::UnpackedHeader*, unsigned int)
+0.20%     37      Thread-2                   f_00623040
+0.20%     37      Thread-2                   f_006230f0
+0.20%     37      Thread-2                   f_006a0110
+0.20%     36      SDLThread                  [kernel.kallsyms][+ffffffc009938a3c]
+0.20%     36      Thread-2                   f_0074d480
+0.20%     36      Thread-2                   memset_a7
+0.20%     36      Thread-4                   libGLESv2_powervr.so[+e423c]
+0.20%     36      Thread-4                   libGLESv2_powervr.so[+f6710]
+0.19%     35      Thread-4                   glBindBuffer
+0.19%     34      Thread-2                   [kernel.kallsyms][+ffffffc0081a5198]
+0.18%     33      SDLThread                  @plt
+0.18%     33      Thread-2                   scudo::Allocator<scudo::AndroidConfig, &(scudo_malloc_postinit)>::allocate(unsigned int, scudo::Chunk::Origin, unsigned int, bool)
+0.18%     33      Thread-4                   scudo::Chunk::compareExchangeHeader(unsigned int, void*, scudo::Chunk::UnpackedHeader*, scudo::Chunk::UnpackedHeader*)
+0.18%     32      Thread-2                   f_00607f90
+0.18%     32      Thread-2                   pthread_getspecific
+0.17%     31      Thread-2                   [kernel.kallsyms][+ffffffc00819d36c]
+0.17%     31      Thread-4                   [kernel.kallsyms][+ffffffc0082322e4]
+0.17%     31      Thread-4                   libGLESv2_powervr.so[+4f250]
+0.17%     30      Thread-4                   libGLESv2_powervr.so[+e424e]
+0.16%     29      Thread-2                   f_006a5e60
+0.16%     29      Thread-2                   f_00701250
+0.16%     29      Thread-4                   void scudo::releaseFreeMemoryToOS<scudo::ReleaseRecorder, scudo::SizeClassAllocator32<scudo::AndroidConfig>::releaseToOSMaybe(scudo::SizeClassAllocator32<scudo::AndroidConfig>::SizeClassInfo*, unsigned int, scudo::ReleaseToOS)::'lambda0'(unsigned int)>(scudo::PageReleaseContext&, scudo::ReleaseRecorder&, scudo::SizeClassAllocator32<scudo::AndroidConfig>::releaseToOSMaybe(scudo::SizeClassAllocator32<scudo::AndroidConfig>::SizeClassInfo*, unsigned int, scudo::ReleaseToOS)::'lambda0'(unsigned int))

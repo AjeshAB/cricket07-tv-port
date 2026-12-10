@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'host/render_rec.c').read_text()
-queue=s[s.index('typedef struct Snapshot {'):s.index('#endif\n\n#ifdef __EMSCRIPTEN__',s.index('typedef struct Snapshot {'))]
+queue=s[s.index('/* Opt-in wall-time counters;'):s.index('#endif\n\n#ifdef __EMSCRIPTEN__',s.index('/* Opt-in wall-time counters;'))]
 queue=queue.replace('pthread_setname_np(pthread_self(), "CricketGL");','')
 preamble=r'''
 #include <assert.h>
