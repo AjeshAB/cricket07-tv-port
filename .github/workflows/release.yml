@@ -46,8 +46,9 @@ jobs:
           case "$V" in ''|*[!0-9A-Za-z.+-]*) echo "::error::bad version '$V'"; exit 1 ;; esac
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "tag=v$V" >> "$GITHUB_OUTPUT"
-          # local builds are versionCode 1; CI codes only go up, so each release installs over the last
-          echo "code=$((GITHUB_RUN_NUMBER + 1))" >> "$GITHUB_OUTPUT"
+          # 100 + run number: above any local test build (those use small codes), and each release
+          # installs over the last
+          echo "code=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v4
         with:
